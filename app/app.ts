@@ -123,7 +123,7 @@ const sources: Sources = {
     if (!id || !isActor(store, did)) return { state: '', id: '' };
     return using(store, now, browser, async db => {
       const post = (await transport(db, store, did)('q', 'postById', { id })).data;
-      return post?.id === id ? { id, state: post.visibility === 'public' ? 'public' : 'private' } : { state: '', id: '' };
+      return { id, state: post?.id === id ? (post.visibility === 'public' ? 'public' : 'private') : '' };
     });
   },
   skyPostSize: ([text]) => measureBlueskyPost(text),
