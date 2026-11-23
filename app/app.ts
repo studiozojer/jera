@@ -81,6 +81,11 @@ function transport(session: Access | null, store: Store, principal: string): Req
   return async (kind,operation,args,id) => {
     check();
     const response=await fetch(`${origin}/${kind}/${encodeURIComponent(operation)}`,{method:'POST',headers:{'content-type':'application/json',authorization:`Bearer ${token}`},body:JSON.stringify(kind==='m'?{id:id||newIntent(),args}:{args}),exactTimeout:15000});
+    if (response.status === 401 || response.status === 403) {
+      check();
+      const error = await response.json().catch(() => null);
+      throw refused(error?.denied || {code:'E_AUTH',message:'Access to this request was denied.'});
+    }
     const result=await response.json(); check();
     if(!response.ok || result.denied) throw refused(result.denied || {code:'E_NETWORK',message:'Could not reach Jera. Your draft is kept.'});
     return result;
@@ -241,11 +246,12 @@ const sources: Sources = {
     const local=draftsFor(store,storage,principal);assertDraftContext(selectedView(mode),await local.get(scope));const draft=await local.save(scope,body,revision,await editedDraft(local,scope,audience,body,fields)); actor(store,principal);
     return draftEnvelope(principal,scope,draft);
   },
-  loadPosts: async ([principal,viewId,cursor,focus,visit,browser,now],store,storage,native) => {
-    if(viewId==='bluesky' || !isActor(store,principal))return {principal:'',viewId,cursor,focus,visit,next:'',partial:false,authorIds:[],posts:[],available:false};
+  loadPosts: async ([principal,viewId,cursor,focus,visit,browser,now,headOnly,headRecord],store,storage,native) => {
+    if(viewId==='bluesky' || !isActor(store,principal))return {principal:'',viewId,cursor,focus,visit,readAt:now,keepHeadOnError:false,headRecord:'',next:'',partial:false,authorIds:[],posts:[],available:false};
     try {return await using(store,now,browser,async db=>{
       const request=transport(db,store,principal);
-      const {rows,next,partial}=await readTimeline(request,selectedView(viewId),cursor,focus);
+      const page=await readTimeline(request,selectedView(viewId),cursor,focus,headOnly,headRecord);
+      const {rows,next,partial}=page;
       const records=rows.sort((a,b)=>a.post.at-b.post.at || a.post.id.localeCompare(b.post.id));
       const ids=[...new Set(records.slice(-100).reverse().flatMap(row=>row.parent ? [row.post.author,row.parent.author] : [row.post.author]))].slice(0,24);
       // Fresh records do not wait for optional public profile networking.
@@ -256,15 +262,21 @@ const sources: Sources = {
         const profile=profiles.get(p.author);
         const name=displayName(p.author);
         const parentAuthor=parent ? displayName(parent.author) : '';
-        const audienceLabel=audience ? (audience.kind==='owner' ? 'Only me' : (audience.name==='Private' ? 'Personal' : audience.name)+' · shared') : 'Personal';
+        const audienceLabel=audience ? (audience.kind==='owner' ? 'Only me' : (audience.name==='Private' ? 'Personal' : audience.name)+' · shared') : headOnly ? '' : 'Personal';
         const elapsed=Math.max(0,now-p.at),minutes=Math.floor(elapsed/60000);
         const stamp=minutes<1?'now':minutes<60?`${minutes}m`:minutes<1440?`${Math.floor(minutes/60)}h`:`${Math.floor(minutes/1440)}d`;
         let detail={purpose:'',references:[] as {id:string;uri:string;revision:string}[]};
         if(!p.deleted&&p.lexicon==='contribution.v1'&&p.payloadJson){const value=JSON.parse(p.payloadJson);detail={purpose:value.purpose,references:value.references.map((r:any,i:number)=>({id:`${p.id}-${i}`,uri:r.uri,revision:r.revision||''}))};}
         return {...detail,feed,audienceLabel,id:p.id,network:false,missingParent:false,images:[],embedUrl:'',embedLabel:'',sourceUrl:'',canDelete:p.author===principal&&!p.deleted,deleted:!!p.deleted,parentAuthor,parentPrincipal:parent?.author||'',parentPublic:parent?.visibility==='public',publicReplies,readableReplies,root:p.root||'',parent:p.parent||'',principal:p.author,avatar:profile?.avatar||'',audience:p.audience||'',at:p.at,visibility:p.visibility,author:name,usesHandle:profile?.usesHandle ?? false,handle:profile?.handle||'',initial:name.slice(0,1).toUpperCase(),body:p.deleted?"This post was deleted.":p.body,stamp};
       });
-      return {principal,viewId,cursor,focus,visit,next,partial,authorIds:ids,posts,available:true};
-    });} catch {return {principal:isActor(store,principal)?principal:'',viewId,cursor,focus,visit,next:'',partial:false,authorIds:[],posts:[],available:false};}
+      return {principal,viewId,cursor,focus,visit,readAt:now,keepHeadOnError:false,headRecord:page.headRecord ?? headRecord,next,partial,authorIds:ids,posts,available:true};
+    });} catch (error) {
+      // A failed enrichment read can keep the separately authorized body.
+      // Explicit denials and identity changes close the whole conversation.
+      const refusal=(error as {refusal?:{code?:string}})?.refusal;
+      const keepHeadOnError=!!headRecord && (!refusal || refusal.code==='E_NETWORK');
+      return {principal:isActor(store,principal)?principal:'',viewId,cursor,focus,visit,readAt:now,headRecord,keepHeadOnError,next:'',partial:false,authorIds:[],posts:[],available:false};
+    }
   },
   loadEarlierDrafts: async ([principal,active,now,browser],store,storage,native) => {
     if(!active||!isActor(store,principal))return {principal:'',items:[],available:false};

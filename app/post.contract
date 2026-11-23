@@ -90,7 +90,7 @@ component Author
       row gap=spaceSm() align-items="center" flex-wrap="wrap" min-width=0 flex=1 flex-basis="8rem"
         AuthorByline(post=post)
         text post.stamp color="tx.secondary" class=WhyteXs
-        if post.visibility == "private"
+        if post.visibility == "private" and post.audienceLabel != ""
           text post.audienceLabel color="tx.secondary" class=WhyteXs
       // Keep the author line at reading height; the full menu target extends
       // into the surrounding space without adding a blank line below the name.

@@ -36,3 +36,28 @@ test('an unavailable focused post ends the lookup and a partial thread cannot pr
   };
   await expect(readTimeline(request, view, '', 'root')).rejects.toThrow('incomplete');
 });
+
+test('the authorized first row and full thread preserve the selected view and reuse one post lookup', async () => {
+  const root = {id:'root', visibility:'public', root:null, parent:null};
+  const child = {id:'child', visibility:'private', root:'root', parent:'root'};
+  const calls: string[] = [];
+  const request: Request = async (_kind, operation) => {
+    calls.push(operation);
+    const data = operation === 'postById' ? root : operation === 'threadPosts' ? [child] : [];
+    return {data, complete:true};
+  };
+  const publicHead = await readTimeline(request, selectedView('public'), '', 'root', true);
+  expect(publicHead.rows.map(row => [row.post.id, row.readableReplies])).toEqual([['root', -1]]);
+  expect(calls).toEqual(['postById']);
+
+  const privateView = selectedView('private');
+  const privateHead = await readTimeline(request, privateView, '', 'root', true);
+  expect(privateHead.rows).toEqual([]);
+  calls.length = 0;
+  const details = await readTimeline(request, privateView, '', 'root', false, privateHead.headRecord);
+  expect(calls.sort()).toEqual(['availableAudiences', 'threadPosts']);
+  expect(details.rows.map(row => [row.post.id, row.readableReplies])).toEqual([['root', 1], ['child', 0]]);
+  const missing = await readTimeline(async () => ({data:null}), privateView, '', 'root', true);
+  expect(missing.rows).toEqual([]);
+  expect(missing.headRecord).toBeUndefined();
+});

@@ -112,9 +112,61 @@ async function measure(browser, siteOrigin, latest, delayMs) {
   } finally { await context.close(); }
 }
 
+// Time a normal tap with real authorized responses. Route delays isolate dependencies.
+async function measureConversation(browser, siteOrigin, latest) {
+  const context = await browser.newContext({viewport:{width:390,height:844}, serviceWorkers:'block'});
+  await context.route('https://**/*', route => route.abort());
+  const samples = [];
+  let slow = '';
+  await context.route(gatewayOrigin + '/q/**', async route => {
+    const operation = new URL(route.request().url()).pathname.slice(3);
+    if (slow === operation || slow === 'all') await sleep(100);
+    await route.continue();
+  });
+  try {
+    const page = await context.newPage();
+    await page.goto(siteOrigin);
+    await page.getByTestId('handle').fill('owner.test');
+    await page.getByTestId('login').click();
+    await page.getByTestId('header-experience-public').click();
+    const row = page.getByTestId('post-row-' + latest.public);
+    await row.waitFor();
+    for (let pass = 1; pass <= 5; pass++) {
+      for (const condition of ['', 'postById', 'threadPosts', 'availableAudiences', 'all']) {
+        await page.waitForLoadState('networkidle');
+        slow = condition;
+        const sample = await row.evaluate((el, {id, reply}) => new Promise((resolve, reject) => {
+          const start = performance.now();
+          let bodyMs;
+          const timer = setTimeout(() => { observer.disconnect(); reject(new Error('Thread did not render')); }, 10000);
+          const observer = new MutationObserver(() => {
+            const elapsed = Math.round(performance.now() - start);
+            if (bodyMs === undefined && document.querySelector('[data-testid="thread-body-' + id + '"]')) bodyMs = elapsed;
+            if (bodyMs === undefined || !document.querySelector('[data-testid="thread-body-' + reply + '"]')) return;
+            clearTimeout(timer);
+            observer.disconnect();
+            const requests = performance.getEntriesByType('resource').filter(r => r.startTime >= start && new URL(r.name).pathname.startsWith('/q/')).map(r => ({
+              operation:new URL(r.name).pathname.slice(3), startMs:Math.round(r.startTime - start), endMs:Math.round(r.responseEnd - start)
+            }));
+            resolve({bodyMs, repliesMs:elapsed, requests});
+          });
+          observer.observe(document.body, {childList:true,subtree:true});
+          el.click();
+        }), {id:latest.public,reply:latest.reply});
+        samples.push({pass,condition:condition || 'loopback',...sample});
+        slow = '';
+        await page.getByTestId('back').click();
+        await row.waitFor();
+      }
+    }
+    return samples;
+  } finally { await context.close(); }
+}
+
 async function checkThreadHandoff(browser, siteOrigin, latest) {
   const context = await browser.newContext({viewport:{width:390,height:844}, serviceWorkers:'block'});
   await context.route('https://**/*', route => route.abort());
+  let failReplies = true;
   let releaseReplies;
   const held = new Promise(resolve => { releaseReplies = resolve; });
   let sawReplies;
@@ -122,7 +174,8 @@ async function checkThreadHandoff(browser, siteOrigin, latest) {
   await context.route(gatewayOrigin + '/q/threadPosts', async route => {
     sawReplies();
     await held;
-    await route.continue();
+    if (failReplies) await route.abort();
+    else await route.continue();
   });
   try {
     const page = await context.newPage();
@@ -132,12 +185,6 @@ async function checkThreadHandoff(browser, siteOrigin, latest) {
     await at('login').click();
     await at('header-experience-public').click();
     const row = at('post-row-' + latest.public);
-    await row.click();
-    await page.waitForFunction(() => location.pathname !== '/' || document.querySelector('[data-testid="opening-conversation"]'));
-    await requested;
-    assert.equal(new URL(page.url()).pathname, '/', 'hold navigation while the authorized conversation read is pending');
-    assert.equal(await row.isVisible(), true, 'keep the outgoing row on screen');
-    assert.equal(await at('thread-frame').count(), 0, 'do not mount an empty destination');
     await page.evaluate(id => {
       window.threadFirstFrame = new Promise(resolve => {
         const observer = new MutationObserver(() => {
@@ -149,10 +196,18 @@ async function checkThreadHandoff(browser, siteOrigin, latest) {
         observer.observe(document.body, {childList:true, subtree:true});
       });
     }, latest.public);
-    releaseReplies();
+    await row.click();
+    await requested;
     await page.waitForURL('**/thread/' + latest.public);
     await at('thread-body-' + latest.public).waitFor();
     assert.equal(await page.evaluate(() => window.threadFirstFrame), true, 'the first destination DOM includes the selected body');
+    await at('replies-loading').waitFor();
+    assert.equal(await at('thread-body-' + latest.reply).count(), 0);
+    releaseReplies();
+    await at('retry-thread').waitFor();
+    assert.equal(await at('thread-body-' + latest.public).isVisible(), true, 'a failed replies request preserves the separately authorized post');
+    failReplies = false;
+    await at('retry-thread').click();
     await at('reply-to-' + latest.reply).click();
     await at('reply-context').waitFor();
     assert.equal(await at('reply-context').textContent(), 'Synthetic nested reply');
@@ -167,7 +222,7 @@ async function checkThreadHandoff(browser, siteOrigin, latest) {
     const cancelled = new Promise(resolve => { cancelledRequest = resolve; });
     let releaseCancelled;
     const cancelledHold = new Promise(resolve => { releaseCancelled = resolve; });
-    await context.route(gatewayOrigin + '/q/threadPosts', async route => {
+    await context.route(gatewayOrigin + '/q/postById', async route => {
       cancelledRequest();
       await cancelledHold;
       await route.continue().catch(() => {});
@@ -176,6 +231,7 @@ async function checkThreadHandoff(browser, siteOrigin, latest) {
       await row.click();
       await at('opening-conversation').waitFor();
       await cancelled;
+      assert.equal(await row.isVisible(), true, 'keep the feed populated while checking the selected post');
       await at('header-experience-private').click();
       await at('post-row-' + latest.private).waitFor();
     } finally {
@@ -221,11 +277,12 @@ try {
   const latest = await seed(tmp);
   browser = await chromium.launch({executablePath:browserBinary().executable});
   await checkThreadHandoff(browser, 'http://127.0.0.1:' + server.address().port, latest);
+  const conversationSamples = await measureConversation(browser, 'http://127.0.0.1:' + server.address().port, latest);
   const samples = [];
   for (const delayMs of [0,50]) {
     samples.push(...await measure(browser, 'http://127.0.0.1:' + server.address().port, latest, delayMs));
   }
-  await writeFile(report, JSON.stringify({postCounts, samples}, null, 2) + '\n');
+  await writeFile(report, JSON.stringify({postCounts, conversationSamples, samples}, null, 2) + '\n');
 } finally {
   await browser?.close();
   server.closeAllConnections();

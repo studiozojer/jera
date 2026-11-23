@@ -108,7 +108,7 @@ test "Public reads historical Snapback posts and supports new posts and replies"
   tap "header-experience-public"
   clock settle
   expect state feedPosts.length == 2
-  expect state visiblePosts.length == 2
+  expect tree missing "thread-frame"
   expect state feedPosts.0 .body == "New public Snapback post ♍︎ ♍️"
   expect state feedPosts.0 .publicReplies == 1
   expect state feedPosts.1 .body == "An earlier public Snapback post"
