@@ -57,6 +57,10 @@ shape Clock
   epochAtZero: number
 shape Account
   principal: string
+shape RememberedView
+  principal: string
+  mode: string
+  canRead: bool
 shape LoginInput
   input: string
   value: string
@@ -75,6 +79,8 @@ shape Ack
   state: string
   id: string
 shape Timeline
+  entry: number
+  offline: bool
   headRecord: string
   readAt: number
   keepHeadOnError: bool
@@ -259,7 +265,7 @@ component App
       else
         focus(`suggestion-${i - 1}`)
   resource time = exactTime() as shape Clock
-  resource account = restore(page.navigationType != "") with time.epochAtZero as shape Account else empty()
+  resource account = restore(page.navigationType != "") with time.epochAtZero as shape Account else empty() transient
   resource profile = accountProfile(account.principal) as shape Profile else empty()
   derive profileReady = profile.principal == account.principal
   derive profileName = profileReady and profile.name != "" ? profile.name : "Your account"
@@ -270,14 +276,19 @@ component App
   derive compact = viewport.width < 704
   state feedHeaderHeight = 0
   resource views = viewOptions() as shape ViewOption[] else empty()
-  resource viewPolicy = viewPolicy(mode) as shape ViewPolicy else empty()
+  resource publicPolicy = viewPolicy("public") as shape ViewPolicy else empty()
+  resource personalPolicy = viewPolicy("private") as shape ViewPolicy else empty()
+  derive viewPolicy = mode == "private" ? personalPolicy : publicPolicy
   derive activeViewLabel = match views.filter(v => v.id == mode).at(0) { case some(v) => v.label, case none => "View" }
   derive writingMode = viewPolicy.id == mode ? viewPolicy.mode : ""
-  derive canWrite = viewPolicy.id == mode and viewPolicy.available and viewPolicy.writable
+  derive canWrite = account.principal != "" and viewPolicy.id == mode and viewPolicy.available and viewPolicy.writable
+  resource launchView = rememberedView(page.navigationType != "") with time.epochAtZero as shape RememberedView else empty()
   resource experienceState = experienceSnapshot(account.principal) as shape ExperienceSnapshot else empty()
-  mutation experienceChanged as shape ExperienceSnapshot refreshes experienceState then afterExperienceChange
+  mutation experienceChanged as shape ExperienceSnapshot queue refreshes experienceState, launchView then afterExperienceChange
   derive currentExperience = match experienceChanged { case some(s) => s.principal == account.principal and s.revision >= experienceState.revision ? s : experienceState, case none => experienceState }
-  derive selectedFeed = currentExperience.principal == account.principal and currentExperience.mode != "" ? currentExperience.mode : "bluesky"
+  derive restoringView = account.principal == "" and pending(account) and launchView.principal != ""
+  derive savedMode = currentExperience.principal == account.principal and account.principal != "" and currentExperience.mode != "" ? currentExperience.mode : ((restoringView or (account.principal != "" and launchView.principal == account.principal)) ? launchView.mode : (failed(experienceState) ? "bluesky" : ""))
+  derive selectedFeed = requestedFeed != "" and pending(experienceChanged) ? requestedFeed : savedMode
   derive linkedThread = match stack(nav).filter(r => r.name == "thread").at(0) { case some(r) => r.params.id, case none => "" }
   resource linkedContext = threadView(account.principal, selectedFeed == "bluesky" ? linkedThread : "", page.navigationType != "", dataNow) as shape Ack else empty()
   derive mode = selectedFeed == "bluesky" and linkedThread != "" and linkedContext.id == linkedThread and linkedContext.state != "" ? linkedContext.state : selectedFeed
@@ -341,7 +352,7 @@ component App
           skyMessage = d.message
       case none
         skyIntent = skyIntent
-  task experienceTheme when currentExperience.principal == account.principal key=`${account.principal}-${mode}`
+  task experienceTheme when restoringView or currentExperience.principal == account.principal key=`${account.principal}-${mode}`
     after(1, applyExperienceTheme)
   action applyExperienceTheme
     setMode("experience", mode == "private" ? "private" : "public")
@@ -356,7 +367,10 @@ component App
   state requestedFeed = ""
   state publicScroll = 0
   state personalScroll = 0
-  state feedCursors: string[] = []
+  state accountVisit = 0
+  state publicCursors: string[] = []
+  state personalCursors: string[] = []
+  derive feedCursors = mode == "private" ? personalCursors : publicCursors
   state revealPage = false
   derive pageCursor = match feedCursors.at(feedCursors.length - 1) { case some(c) => c, case none => "" }
   state feedThreadKey = ""
@@ -364,14 +378,26 @@ component App
   derive threadVisit = match threadStack.at(threadStack.length - 1) { case some(entry) => entry.id, case none => -1 }
   derive activeThread = match threadStack.at(threadStack.length - 1) { case some(entry) => entry.params.id, case none => "" }
   derive threadFocus = top(nav).name == "home" ? "" : activeThread
-  derive requestedMode = pending(experienceChanged) and requestedFeed != "" ? requestedFeed : mode
-  derive queryCursor = requestedMode == mode ? pageCursor : ""
-  resource timeline = loadPosts(account.principal, requestedMode, queryCursor, "", feedVisit, page.navigationType != "", dataNow, false, "") as shape Timeline else empty()
-  resource threadHead = loadPosts(threadFocus == "" ? "" : account.principal, mode, "", threadFocus, threadVisit, page.navigationType != "", dataNow, true, "") as shape Timeline else empty()
+  derive queryCursor = pageCursor
+  derive publicCursor = match publicCursors.at(publicCursors.length - 1) { case some(c) => c, case none => "" }
+  derive personalCursor = match personalCursors.at(personalCursors.length - 1) { case some(c) => c, case none => "" }
+  resource publicTimeline = feedPage(account.principal, "public", publicCursor, accountVisit, 0, page.navigationType != "", dataNow) when account.principal != "" and mode == "public" and dataNow > 0 as shape Timeline else empty() transient
+  // A still-valid bearer can ask while restore checks the device grant. Only
+  // currentTimeline can publish rows, once that same account has returned.
+  derive personalReader = restoringView and current(launchView) and launchView.canRead and launchView.mode == "private" ? launchView.principal : account.principal
+  resource personalTimeline = feedPage(personalReader, "private", personalCursor, accountVisit, feedVisit, page.navigationType != "", dataNow) when personalReader != "" and mode == "private" and dataNow > 0 as shape Timeline else empty() transient
+  resource savedPublic = savedPublicPage(account.principal, accountVisit) with dataNow when account.principal != "" and mode == "public" and publicCursor == "" as shape Timeline else empty() transient
+  derive liveTimeline = mode == "private" ? personalTimeline : publicTimeline
+  derive timelinePending = mode == "private" ? pending(personalTimeline) : pending(publicTimeline)
+  derive timelineFailed = mode == "private" ? failed(personalTimeline) : failed(publicTimeline)
+  derive livePageMatches = liveTimeline.visit == accountVisit and liveTimeline.principal == account.principal and liveTimeline.viewId == mode and liveTimeline.cursor == queryCursor
+  derive showingSavedPublic = not livePageMatches and not timelineFailed and mode == "public" and queryCursor == "" and savedPublic.available and savedPublic.principal == account.principal and savedPublic.visit == accountVisit and account.principal != ""
+  derive timeline = showingSavedPublic ? savedPublic : liveTimeline
+  resource threadHead = loadPosts(threadFocus == "" ? "" : account.principal, mode, "", threadFocus, threadVisit, page.navigationType != "", dataNow, true, "") as shape Timeline else empty() transient
   derive currentHead = threadFocus != "" and threadHead.visit == threadVisit and threadHead.principal == account.principal and threadHead.viewId == mode and threadHead.focus == threadFocus
   derive hasHead = currentHead and threadHead.available and threadHead.headRecord != ""
-  resource conversation = loadPosts(hasHead ? account.principal : "", mode, "", threadFocus, threadVisit, page.navigationType != "", threadHead.readAt, false, (hasHead ? threadHead.headRecord : "")) as shape Timeline else empty()
-  derive currentTimeline = timeline.visit == feedVisit and timeline.principal == account.principal and timeline.viewId == mode and timeline.cursor == queryCursor
+  resource conversation = loadPosts(hasHead ? account.principal : "", mode, "", threadFocus, threadVisit, page.navigationType != "", threadHead.readAt, false, (hasHead ? threadHead.headRecord : "")) as shape Timeline else empty() transient
+  derive currentTimeline = account.principal != "" and (showingSavedPublic or livePageMatches)
   derive currentConversation = hasHead and conversation.headRecord == threadHead.headRecord and conversation.visit == threadVisit and conversation.principal == account.principal and conversation.viewId == mode and conversation.focus == threadFocus
   derive resolvingLinkedThread = mode == "bluesky" and (linkedContext.id != linkedThread or pending(linkedContext))
   derive headSettled = currentHead and not pending(threadHead)
@@ -383,13 +409,17 @@ component App
   resource postProfiles = refreshPostProfiles(account.principal, mode, authorIds, dataNow) as shape PostProfiles else empty()
   derive freshPeople = postProfiles.principal == account.principal and postProfiles.viewId == mode ? postProfiles.profiles : []
   derive people = [profile].filter(p => p.principal == account.principal).concat(freshPeople)
-  derive feedPosts = currentTimeline ? sortBy(timeline.posts.map(p => attributedPost(p, people)), p => p.at, "desc") : []
+  // Personal roots and private replies to public parents are published into
+  // the author's own audience. Other authors' grants are checked on re-entry.
+  derive personalRecheck = mode == "private" and timeline.entry != feedVisit
+  derive tabRows = personalRecheck ? timeline.posts.filter(p => p.principal == account.principal and (p.parent == "" or p.parentPublic)) : timeline.posts
+  derive feedPosts = currentTimeline ? sortBy(tabRows.filter(p => not removedPosts.includes(p.id)).map(p => attributedPost(p, people)), p => p.at, "desc") : []
   derive showHeadOnly = hasHead and not failed(conversation) and (not currentConversation or conversation.keepHeadOnError)
   derive visiblePosts = (showHeadOnly ? threadHead.posts : (currentConversation ? conversation.posts : [])).map(p => attributedPost(p, people))
   // Reuse the live row only on the route opened by its feed tap. A fresh
   // result (including an empty result or a refusal) takes precedence.
   derive fromFeedTap = top(nav).name == "thread" and feedThreadKey == `${account.principal}|${mode}|${feedVisit}|${queryCursor}|${top(nav).id}`
-  derive selectedFeedRow = fromFeedTap and not failed(timeline) ? feedPosts.filter(p => p.id == threadFocus and not p.deleted) : []
+  derive selectedFeedRow = fromFeedTap and not timelineFailed ? feedPosts.filter(p => p.id == threadFocus and not p.deleted) : []
   derive previewingFeedRow = selectedFeedRow.length == 1 and not currentHead and not failed(threadHead) and pending(threadHead)
   derive threadCards = previewingFeedRow ? selectedFeedRow : (showHeadOnly ? visiblePosts.map(p => withFeedDetails(p, selectedFeedRow)) : visiblePosts)
   task recheckFeedRow when fromFeedTap and headSettled and selectedFeedRow.length > 0 and threadHead.posts.filter(p => p.id == threadFocus and not p.deleted).length == 0 key=threadVisit
@@ -459,16 +489,22 @@ component App
     every(15000, syncSavedDrafts)
   action syncSavedDrafts
     send draftsSynced = syncAllDrafts(account.principal, time.epochAtZero + performanceNow(), page.navigationType != "")
-  mutation published as shape Published refreshes timeline, threadHead, conversation then afterPost
+  mutation published as shape Published refreshes publicTimeline, personalTimeline, threadHead, conversation then afterPost
   action olderPosts
-    if currentTimeline and timeline.next != "" and not pending(timeline)
-      feedCursors = feedCursors.concat([timeline.next])
+    if currentTimeline and timeline.next != "" and not timelinePending
+      if mode == "private"
+        personalCursors = personalCursors.concat([timeline.next])
+      else
+        publicCursors = publicCursors.concat([timeline.next])
       revealPage = true
   action newerPosts
     if feedCursors.length > 0
-      feedCursors = feedCursors.slice(0, feedCursors.length - 1)
+      if mode == "private"
+        personalCursors = personalCursors.slice(0, personalCursors.length - 1)
+      else
+        publicCursors = publicCursors.slice(0, publicCursors.length - 1)
       revealPage = true
-  task changedFeedPage when revealPage and currentTimeline and not pending(timeline)
+  task changedFeedPage when revealPage and currentTimeline and not timelinePending
     after(1, showFeedPage)
   action showFeedPage
     revealPage = false
@@ -479,9 +515,12 @@ component App
       case none
         revealPage = false
   action refreshPosts
-    refresh timeline
+    if mode == "private"
+      refresh personalTimeline
+    if mode == "public"
+      refresh publicTimeline
   action pullToRefreshFeed
-    if top(nav).name == "home" and (mode == "public" or mode == "private") and not pending(experienceChanged) and not pending(timeline)
+    if top(nav).name == "home" and (mode == "public" or mode == "private") and not pending(experienceChanged) and not timelinePending
       revealPage = false
       if mode == "public"
         publicScroll = 0
@@ -489,9 +528,12 @@ component App
         personalScroll = 0
       // Resetting the cursor already requests the newest page.
       if feedCursors.length > 0
-        feedCursors = []
+        if mode == "public"
+          publicCursors = []
+        else
+          personalCursors = []
       else
-        refresh timeline
+        refreshPosts()
   action pullToRefreshThread(entryId: number)
     if top(nav).id == entryId and top(nav).name == "thread" and not pending(conversation)
       refreshConversation()
@@ -503,7 +545,14 @@ component App
   state deleteTarget = ""
   state deleteActor = ""
   state deleteErrorShown = false
-  mutation deletedPost as shape Ack refreshes timeline, threadHead, conversation
+  state removedPosts: string[] = []
+  mutation deletedPost as shape Ack refreshes publicTimeline, personalTimeline, threadHead, conversation then afterDelete
+  action afterDelete
+    match deletedPost
+      case some(result)
+        removedPosts = removedPosts.concat([result.id])
+      case none
+        removedPosts = removedPosts
   task deleteFailed when account.principal != "" and failed(deletedPost) and not deleteErrorShown
     after(1, showDeleteError)
   action showDeleteError
@@ -523,24 +572,23 @@ component App
       send deletedPost = deletePost(deleteActor, deleteTarget, time.epochAtZero + performanceNow(), page.navigationType != "")
     deleteTarget = ""
     deleteActor = ""
-  derive feedScroll = currentTimeline and queryCursor == "" ? (mode == "private" ? personalScroll : (mode == "public" ? publicScroll : 0)) : 0
+  derive feedScroll = currentTimeline ? (mode == "private" ? personalScroll : (mode == "public" ? publicScroll : 0)) : 0
   action rememberFeedScroll(left: number, offset: number)
     // A rubber-band pull is transient, not a position to restore.
-    if offset >= 0 and top(nav).name == "home" and currentTimeline and queryCursor == "" and not pending(experienceChanged) and not pending(timeline)
+    if offset >= 0 and top(nav).name == "home" and currentTimeline and not revealPage and not pending(experienceChanged)
       if mode == "public"
         publicScroll = offset
       if mode == "private"
         personalScroll = offset
   action selectExperience(value: string)
-    if top(nav).name == "home" and value != mode and not pending(experienceChanged) and not pending(published) and not pendingDraft and (top(nav).name != "compose" or replyTo == "" or canReplyInExperience(posts, replyTo, value))
-      if top(nav).name != "compose"
-        replyTo = ""
+    if top(nav).name == "home" and account.principal != "" and value != mode and not pending(published) and not pendingDraft
+      replyTo = ""
       requestedFeed = value
       feedVisit = feedVisit + 1
       send experienceChanged = changeExperience(account.principal, value, time.epochAtZero + performanceNow())
   action afterExperienceChange
-    requestedFeed = ""
-    feedCursors = []
+    if not pending(experienceChanged)
+      requestedFeed = ""
     revealPage = false
     composeContextChanged = true
     if recoveringEarlierDraft and top(nav).name == "earlierDrafts" and currentExperience.principal == account.principal
@@ -556,7 +604,7 @@ component App
   action openThread(id: string)
     repliesNotice = -1
     if top(nav).name == "home"
-      if not pending(experienceChanged) and account.principal != "" and feedPosts.filter(p => p.id == id).length == 1
+      if account.principal != "" and feedPosts.filter(p => p.id == id).length == 1
         let destination = push(nav, path("thread", id))
         feedThreadKey = `${account.principal}|${mode}|${feedVisit}|${queryCursor}|${top(destination).id}`
         nav = destination
@@ -668,8 +716,8 @@ component App
   derive audienceMemberIds = top(nav).name == "audience" and audience.principal == account.principal and audience.available ? audience.members.map(member => member.principal) : []
   resource audienceProfiles = loadAudienceProfiles(account.principal, audienceMemberIds, dataNow) as shape AudienceProfiles else empty()
   derive audienceMembers = audience.members.map(member => namedAudienceMember(member, audienceProfiles.principal == account.principal ? audienceProfiles.profiles : []))
-  mutation audienceGranted as shape Ack refreshes audience, timeline, threadHead, conversation then afterAudienceGrant
-  mutation audienceRevoked as shape Ack refreshes audience, timeline, threadHead, conversation
+  mutation audienceGranted as shape Ack refreshes audience, publicTimeline, personalTimeline, threadHead, conversation then afterAudienceGrant
+  mutation audienceRevoked as shape Ack refreshes audience, publicTimeline, personalTimeline, threadHead, conversation
   action openAudience
     nav = push(back(nav), "/audience")
   action editAudienceInput(value: string)
@@ -683,7 +731,8 @@ component App
     if audience.principal == account.principal and not pending(audienceRevoked)
       send audienceRevoked = revokeAudience(account.principal, audience.id, did, time.epochAtZero + performanceNow(), page.navigationType != "")
   action openAccount
-    nav = push(nav, "/account")
+    if account.principal != ""
+      nav = push(nav, "/account")
   action closeAccount
     nav = depth(nav) > 1 ? back(nav) : go(nav, "/")
   action logout
@@ -693,7 +742,10 @@ component App
     publicScroll = 0
     personalScroll = 0
     feedVisit = feedVisit + 1
-    feedCursors = []
+    removedPosts = []
+    accountVisit = accountVisit + 1
+    publicCursors = []
+    personalCursors = []
     revealPage = false
     skyOwner = ""
     skyText = ""
@@ -736,16 +788,16 @@ component App
       for entry in stack(nav) key=entry.id
         if entry.name == "home"
           column navigationKey=`${entry.id}` navigationBar="none" position="absolute" inset=0 box-sizing="border-box"
-            if account.principal == ""
+            if account.principal == "" and not restoringView
               header appearance="none" border-width=0 padding="32px"
                 JeraWordmark(scale=2)
-            if account.principal != ""
-              FeedScroll(mode=mode, label=activeViewLabel, offset=feedScroll, remember=rememberFeedScroll, reload=pullToRefreshFeed, refreshing=pending(timeline))
+            if account.principal != "" or restoringView
+              FeedScroll(mode=mode, label=activeViewLabel, offset=feedScroll, remember=rememberFeedScroll, reload=pullToRefreshFeed, refreshing=timelinePending)
                 column min-height="100%"
-                  ReadingHeader(account=openAccount, avatar=profileAvatar, name=profileName, compact=compact, measure=measureFeedHeader, mode=mode, options=views, changeExperience=selectExperience, switchDisabled=(pending(published) or pendingDraft), touch=(viewport.pointer == "coarse"))
+                  ReadingHeader(account=openAccount, avatar=profileAvatar, name=profileName, compact=compact, measure=measureFeedHeader, mode=mode, options=views, changeExperience=selectExperience, restoring=restoringView, switching=pending(experienceChanged), switchDisabled=(restoringView or pending(published) or pendingDraft), touch=(viewport.pointer == "coarse"))
                   column id="view-feed" role="tabpanel" aria-labelledby=`view-tab-${mode}` flex=1 min-height=0 width="100%" max-width="44rem" margin="0 auto" box-sizing="border-box" padding-right=(compact ? 0 : spaceMd()) padding-left=(compact ? 0 : spaceMd())
                     column flex=1 border-left-width=(compact ? 0 : 1) border-right-width=(compact ? 0 : 1) border-left-style="solid" border-right-style="solid" border-color="bd.primary" padding-bottom=(compact ? "5rem" : "6rem")
-                      if mode == "bluesky"
+                      if account.principal != "" and mode == "bluesky"
                         column padding=spaceLg() gap=spaceMd()
                           text (profileHandle != "" ? `Posting as @${profileHandle}` : `Posting as ${account.principal.slice(0, 8)}…${account.principal.slice(-6)}`) class=WhyteSm color="tx.secondary" overflow-wrap="break-word"
                           textarea id="sky-composer" testId="sky-composer" aria-label="Write a Bluesky post" aria-describedby="sky-count" placeholder="What's on your mind?" value=(skyReady ? skyText : "") input=editSky disabled=(not skyReady or skyPending or pending(skyPublished)) maxlength=12000 rows=3 width="100%" box-sizing="border-box" padding=spaceMd() border="1px solid bd.primary" border-radius=radiusMd() background-color="bg.field" color="tx.primary" class=WhyteSm
@@ -789,7 +841,7 @@ component App
                             column flex=1 flex-basis="12rem" min-width=0 gap="dao.space.xs"
                               // Clear the menu's full touch target without widening action gaps.
                               column gap=spaceSm()
-                                Author(checking=false, post=item, remove=requestDelete, menuId=`stream-menu-${item.id}`, clearance=(feedHeaderHeight + spaceSm()))
+                                Author(checking=(showingSavedPublic or timeline.offline), post=item, remove=requestDelete, menuId=`stream-menu-${item.id}`, clearance=(feedHeaderHeight + spaceSm()))
                                 column gap="dao.space.xs"
                                   if item.parent != ""
                                     text `Replying to ${item.parentAuthor}` class=WhyteXs color="tx.secondary"
@@ -800,19 +852,23 @@ component App
                           if feedCursors.length > 0
                             Button(controlId="", label="Newer posts", kind="ghost", size="medium", icon=none, disabled=false, busy=false, press=newerPosts, testId="newer-posts")
                           if currentTimeline and timeline.next != ""
-                            Button(controlId="", label="Older posts", kind="ghost", size="medium", icon=none, disabled=pending(timeline), busy=false, press=olderPosts, testId="older-posts")
+                            Button(controlId="", label="Older posts", kind="ghost", size="medium", icon=none, disabled=timelinePending, busy=false, press=olderPosts, testId="older-posts")
+                      if currentTimeline and timeline.available and timeline.offline
+                        row padding=spaceLg() gap=spaceMd()
+                          text "Showing saved posts." role="status" class=WhyteSm color="tx.secondary"
+                          Button(controlId="", label="Try again", kind="ghost", size="medium", icon=none, disabled=false, busy=timelinePending, press=refreshPosts, testId="retry-saved-posts")
                       if currentTimeline and timeline.partial
                         text "Some posts could not be loaded." role="status" color="tx.secondary" class=WhyteSm padding=spaceLg()
-                      if mode != "bluesky" and currentTimeline and feedPosts.length == 0 and timeline.available and not timeline.partial and timeline.next == "" and not pending(timeline) and not failed(timeline)
+                      if mode != "bluesky" and currentTimeline and feedPosts.length == 0 and timeline.available and not timeline.offline and not showingSavedPublic and not personalRecheck and not timeline.partial and timeline.next == "" and not timelinePending and not timelineFailed
                         text "Nothing here yet." color="tx.secondary" class=WhyteSm padding=spaceXxl()
-                      if mode != "bluesky" and (failed(timeline) or (currentTimeline and not timeline.available and not pending(timeline)))
+                      if mode != "bluesky" and (timelineFailed or (currentTimeline and not timeline.available and not timelinePending))
                         column padding=spaceLg() gap=spaceSm()
                           text "Couldn’t load posts." color="tx.secondary" class=WhyteSm
-                          Button(controlId="", label="Try again", kind="ghost", size="medium", icon=none, disabled=false, busy=pending(timeline), press=refreshPosts, testId="retry-posts")
+                          Button(controlId="", label="Try again", kind="ghost", size="medium", icon=none, disabled=false, busy=timelinePending, press=refreshPosts, testId="retry-posts")
                       box height="env(safe-area-inset-bottom)" flex-shrink=0
               if canWrite
                 WriteButton(write=write, compact=compact)
-            if account.principal == "" and not pending(account)
+            if account.principal == "" and not pending(account) and not pending(signedOut)
               scroll flex=1 min-height=0
                 column padding="48px 24px 24px" gap=16 max-width="44rem" margin="0 auto" width="100%" box-sizing="border-box"
                   if failed(account)

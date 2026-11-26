@@ -11,6 +11,10 @@ export function validAccess(value: Access | null, now: number): value is Access 
     typeof value.token === 'string' && value.token && Number.isFinite(value.expiresAt) && value.expiresAt > now);
 }
 
+export function accessReadyForReads(access: Access, now: number, browser: boolean) {
+  return access.expiresAt - now > (browser ? 7 : 0.5) * 86400000;
+}
+
 export function rememberedSession(store: Store, key: string, request: Request) {
   const deviceKey = key + '-device';
   function clear() {
@@ -25,8 +29,7 @@ export function rememberedSession(store: Store, key: string, request: Request) {
       const device: Device = JSON.parse(saved);
       const before = store.get(key);
       const access: Access | null = before ? JSON.parse(before) : null;
-      const renewBefore = (browser ? 7 : 0.5) * 86400000;
-      if (!force && access?.principal === device.principal && access.expiresAt - now > renewBefore) return device.principal;
+      if (!force && access && access.principal === device.principal && accessReadyForReads(access, now, browser)) return device.principal;
       let result;
       try { result = await request('/oauth/device/session', {}, device.credential); }
       catch (error) {

@@ -29,6 +29,7 @@ component Chrome
     mode: string
     options: ViewOption[]
     changeExperience: action
+    restoring: bool
     switchDisabled: bool
     touch: bool
     account: action
@@ -38,7 +39,7 @@ component Chrome
       row gap=spaceXl() align-items="center" flex-wrap="wrap"
         JeraWordmark(scale=(compact ? 1.6 : 2))
       row gap=spaceMd() align-items="center" flex-wrap="wrap"
-        button press=account aria-label="Your account" testId="account-avatar" appearance="none" class=QuietAction width="2.75rem" height="2.75rem" padding=0 border-width=0 border-radius=radiusMd() background-color="bg.field" color="tx.primary"
+        button press=account disabled=restoring aria-label="Your account" testId="account-avatar" appearance="none" class=QuietAction width="2.75rem" height="2.75rem" padding=0 border-width=0 border-radius=radiusMd() background-color="bg.field" color="tx.primary"
           AccountAvatar(src=avatar, label=name, size="2.75rem", radius=radiusMd())
 
 component WriteButton
@@ -54,11 +55,13 @@ component WriteButton
 // stationary outline/corners; it never owns scrolling or pointer input.
 component ReadingHeader
   props
+    switching: bool
     avatar: string
     name: string
     mode: string
     options: ViewOption[]
     changeExperience: action
+    restoring: bool
     switchDisabled: bool
     touch: bool
     account: action
@@ -66,8 +69,8 @@ component ReadingHeader
     measure: action
   view
     column resize=measure position="sticky" top=0 z-index=2 background-color="experience.canvas" padding-bottom=(compact ? 0 : spaceSm()) testId="reading-header"
-      Chrome(account=account, compact=compact, mode=mode, options=options, avatar=avatar, name=name, changeExperience=changeExperience, switchDisabled=switchDisabled, touch=touch)
-      ViewTabs(options=options, selected=mode, change=changeExperience, disabled=switchDisabled)
+      Chrome(account=account, restoring=restoring, compact=compact, mode=mode, options=options, avatar=avatar, name=name, changeExperience=changeExperience, switchDisabled=switchDisabled, touch=touch)
+      ViewTabs(options=options, selected=mode, change=changeExperience, disabled=switchDisabled, switching=switching)
       if not compact
         ReadingCap()
 

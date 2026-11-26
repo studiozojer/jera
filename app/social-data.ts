@@ -69,6 +69,15 @@ export class Drafts {
     }, true);
   }
   device() { return this.use(v => v.device); }
+  // Launch chrome can read the preference without initializing or migrating a vault.
+  async rememberedMode(): Promise<ExperienceMode | null> {
+    try {
+      const vault: Vault = JSON.parse(new TextDecoder().decode(await this.fs.readFile(await this.path())));
+      if (vault.version === 1 && vault.origin === this.origin && vault.principal === this.principal &&
+          (vault.selectedFeed === 'public' || vault.selectedFeed === 'private' || vault.selectedFeed === 'bluesky')) return vault.selectedFeed;
+    } catch { /* A first launch has no saved selection. */ }
+    return null;
+  }
   mode() { return this.use(v => v.selectedFeed ?? 'bluesky'); }
   setMode(mode: ExperienceMode) {
     if (!['public','private','bluesky'].includes(mode)) throw new Error('Unknown experience.');
