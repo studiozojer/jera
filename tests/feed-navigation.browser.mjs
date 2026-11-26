@@ -144,6 +144,11 @@ async function checkRememberedTabs(browser, siteOrigin, latest) {
       await auth.release();
       await fresh.started;
       await row(temporary).waitFor({timeout:2000});
+      assert.ok(await row(temporary).evaluate(el => {
+        const row = el.getBoundingClientRect();
+        const port = el.closest('[data-testid=stream]').getBoundingClientRect();
+        return row.bottom > port.top && row.top < port.bottom;
+      }), 'a saved first post is inside the viewport before the fresh page arrives');
       await latest.remove(temporary);
       console.log('PASS: newest Public post visible from the device copy before the fresh page returns.');
     } finally { await auth.release(); await fresh.release(); }
@@ -190,18 +195,29 @@ async function checkRememberedTabs(browser, siteOrigin, latest) {
     assert.equal(await row(temporary).count(), 0, 'offline refresh cannot revive a deleted post');
     await row(latest.public).waitFor();
     await context.unroute(gatewayOrigin + '/q/feedRoots');
+    await stream.evaluate(el => el.scrollTo(0, el.scrollHeight));
     await page.getByTestId('retry-saved-posts').click();
+    await stream.evaluate(el => el.scrollTo(0, el.scrollHeight));
     await page.getByTestId('older-posts').click();
     await page.getByTestId('newer-posts').waitFor();
     await row(latest.public).waitFor({state:'hidden'});
-    const older = page.locator('[data-testid^="post-row-"]').first();
-    await older.waitFor();
-    const olderId = await older.getAttribute('data-testid');
+    // Windowed rows can be recycled in a different DOM order. Remember the
+    // leading visible row, the same anchor a reader can recognize on return.
+    const visibleRow = await page.waitForFunction(() => {
+      const stream = document.querySelector('[data-testid=stream]');
+      const port = stream.getBoundingClientRect();
+      const rows = [...stream.querySelectorAll('[data-testid^="post-row-"]')]
+        .map(row => ({id:row.dataset.testid,rect:row.getBoundingClientRect()}))
+        .filter(({rect}) => rect.height > 0 && rect.top >= port.top && rect.top < port.bottom);
+      return rows.sort((a,b) => a.rect.top-b.rect.top)[0]?.id;
+    });
+    const olderId = await visibleRow.jsonValue();
     await tab('private').click();
     await row(latest.private).waitFor();
     await tab('public').click();
     await page.getByTestId(olderId).waitFor();
     assert.equal(await row(latest.public).count(), 0, 'Public stayed on its older page');
+    await stream.evaluate(el => el.scrollTo(0, el.scrollHeight));
     await page.getByTestId('newer-posts').click();
     await row(latest.public).waitFor();
     // Deliver multiple taps without giving the first local vault write time to settle.

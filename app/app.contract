@@ -493,15 +493,19 @@ component App
   action olderPosts
     if currentTimeline and timeline.next != "" and not timelinePending
       if mode == "private"
+        personalScroll = 0
         personalCursors = personalCursors.concat([timeline.next])
       else
+        publicScroll = 0
         publicCursors = publicCursors.concat([timeline.next])
       revealPage = true
   action newerPosts
     if feedCursors.length > 0
       if mode == "private"
+        personalScroll = 0
         personalCursors = personalCursors.slice(0, personalCursors.length - 1)
       else
+        publicScroll = 0
         publicCursors = publicCursors.slice(0, publicCursors.length - 1)
       revealPage = true
   task changedFeedPage when revealPage and currentTimeline and not timelinePending
@@ -510,8 +514,8 @@ component App
     revealPage = false
     match feedPosts.at(0)
       case some(p)
+        scrollIntoView("stream", p.id, block="start", behavior="instant")
         focus(`feed-item-${p.id}`)
-        scrollIntoView(`feed-item-${p.id}`, block="start")
       case none
         revealPage = false
   action refreshPosts
@@ -792,11 +796,13 @@ component App
               header appearance="none" border-width=0 padding="32px"
                 JeraWordmark(scale=2)
             if account.principal != "" or restoringView
-              FeedScroll(mode=mode, label=activeViewLabel, offset=feedScroll, remember=rememberFeedScroll, reload=pullToRefreshFeed, refreshing=timelinePending)
-                column min-height="100%"
-                  ReadingHeader(account=openAccount, avatar=profileAvatar, name=profileName, compact=compact, measure=measureFeedHeader, mode=mode, options=views, changeExperience=selectExperience, restoring=restoringView, switching=pending(experienceChanged), switchDisabled=(restoringView or pending(published) or pendingDraft), touch=(viewport.pointer == "coarse"))
-                  column id="view-feed" role="tabpanel" aria-labelledby=`view-tab-${mode}` flex=1 min-height=0 width="100%" max-width="44rem" margin="0 auto" box-sizing="border-box" padding-right=(compact ? 0 : spaceMd()) padding-left=(compact ? 0 : spaceMd())
-                    column flex=1 border-left-width=(compact ? 0 : 1) border-right-width=(compact ? 0 : 1) border-left-style="solid" border-right-style="solid" border-color="bd.primary" padding-bottom=(compact ? "5rem" : "6rem")
+              ReadingHeader(account=openAccount, avatar=profileAvatar, name=profileName, compact=compact, measure=measureFeedHeader, mode=mode, options=views, changeExperience=selectExperience, restoring=restoringView, switching=pending(experienceChanged), switchDisabled=(restoringView or pending(published) or pendingDraft), touch=(viewport.pointer == "coarse"))
+              column id="view-feed" role="tabpanel" aria-labelledby=`view-tab-${mode}` display="flex" flex-direction="column" flex=1 min-height=0 width="100%" max-width="44rem" margin="0 auto" box-sizing="border-box" padding-right=(compact ? 0 : spaceMd()) padding-left=(compact ? 0 : spaceMd())
+                // The empty shell has no row to anchor. Give the first usable
+                // page a new list, then keep it through background refreshes.
+                for hasPage in [currentTimeline] key=hasPage
+                  list id="stream" testId="stream" virtualized=true appearance="none" estimated-item-height=140 scrollTop=feedScroll scroll=rememberFeedScroll refresh=pullToRefreshFeed refreshing=((mode == "public" or mode == "private") and timelinePending) aria-label=(mode == "bluesky" ? "Bluesky posts" : activeViewLabel) tabindex=0 flex=1 min-height=0 width="100%" border-left-width=(compact ? 0 : 1) border-right-width=(compact ? 0 : 1) border-left-style="solid" border-right-style="solid" border-color="bd.primary" overflow-y="auto" overflow-x="hidden"
+                    column
                       if account.principal != "" and mode == "bluesky"
                         column padding=spaceLg() gap=spaceMd()
                           text (profileHandle != "" ? `Posting as @${profileHandle}` : `Posting as ${account.principal.slice(0, 8)}…${account.principal.slice(-6)}`) class=WhyteSm color="tx.secondary" overflow-wrap="break-word"
@@ -832,21 +838,22 @@ component App
                               text "Open on Bluesky" href=item.url class=WhyteXs color="tx.link" text-decoration="underline"
                       if canWrite
                         FeedComposer(write=write, avatar=profileAvatar, name=profileName)
-                      for item, index in feedPosts key=item.id
-                        article id=`feed-item-${item.id}` press=openThread(item.id) role="link" aria-label=`Open thread by ${bylineLabel(item)}: ${item.body.slice(0, 64)}` tabindex=0 testId=`post-row-${item.id}` class=Action border-radius=0 scroll-margin-top=(feedHeaderHeight + spaceSm()) padding-top=spaceMd() padding-bottom="dao.space.xs" padding-left=spaceLg() padding-right=spaceLg() border-top-width=(index == 0 ? 0 : 1) border-top-style="solid" border-top-color="bd.primary" display="flex" flex-direction="column" gap=spaceSm()
-                          :hover
-                            background-color="transparent"
-                          row gap=spaceMd() align-items="flex-start" flex-wrap="wrap"
-                            PostAvatar(post=item)
-                            column flex=1 flex-basis="12rem" min-width=0 gap="dao.space.xs"
-                              // Clear the menu's full touch target without widening action gaps.
-                              column gap=spaceSm()
-                                Author(checking=(showingSavedPublic or timeline.offline), post=item, remove=requestDelete, menuId=`stream-menu-${item.id}`, clearance=(feedHeaderHeight + spaceSm()))
-                                column gap="dao.space.xs"
-                                  if item.parent != ""
-                                    text `Replying to ${item.parentAuthor}` class=WhyteXs color="tx.secondary"
-                                  PostContent(post=item, bodyTestId=`body-${item.id}`)
-                              PostActions(commentDisabled=false, post=item, comments=(mode == "public" ? item.publicReplies : item.readableReplies), comment=openThread(item.id), commentId=`thread-${item.id}`, commentLabel="Open conversation", context=`stream-${item.id}`, clearance=(feedHeaderHeight + spaceSm()))
+                    for item, index in feedPosts key=item.id
+                      article id=`feed-item-${item.id}` press=openThread(item.id) role="link" aria-label=`Open thread by ${bylineLabel(item)}: ${item.body.slice(0, 64)}` tabindex=0 testId=`post-row-${item.id}` class=Action border-radius=0 scroll-margin-top=(feedHeaderHeight + spaceSm()) padding-top=spaceMd() padding-bottom="dao.space.xs" padding-left=spaceLg() padding-right=spaceLg() border-top-width=(index == 0 ? 0 : 1) border-top-style="solid" border-top-color="bd.primary" display="flex" flex-direction="column" gap=spaceSm()
+                        :hover
+                          background-color="transparent"
+                        row gap=spaceMd() align-items="flex-start" flex-wrap="wrap"
+                          PostAvatar(post=item)
+                          column flex=1 flex-basis="12rem" min-width=0 gap="dao.space.xs"
+                            // Clear the menu's full touch target without widening action gaps.
+                            column gap=spaceSm()
+                              Author(checking=(showingSavedPublic or timeline.offline), post=item, remove=requestDelete, menuId=`stream-menu-${item.id}`, clearance=(feedHeaderHeight + spaceSm()))
+                              column gap="dao.space.xs"
+                                if item.parent != ""
+                                  text `Replying to ${item.parentAuthor}` class=WhyteXs color="tx.secondary"
+                                PostContent(post=item, bodyTestId=`body-${item.id}`)
+                            PostActions(commentDisabled=false, post=item, comments=(mode == "public" ? item.publicReplies : item.readableReplies), comment=openThread(item.id), commentId=`thread-${item.id}`, commentLabel="Open conversation", context=`stream-${item.id}`, clearance=(feedHeaderHeight + spaceSm()))
+                    column padding-bottom=(compact ? "5rem" : "6rem")
                       if mode != "bluesky" and (feedCursors.length > 0 or (currentTimeline and timeline.next != ""))
                         row gap=spaceSm() padding=spaceLg()
                           if feedCursors.length > 0
