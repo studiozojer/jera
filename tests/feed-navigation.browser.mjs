@@ -56,6 +56,13 @@ async function seed(tmp) {
   const {result: reply} = await owner.mutate('publishPost', {intent:intentId(), body:'Synthetic nested reply',
     visibility:'public', audience:null, parent:latest.public});
   latest.reply = reply.id;
+  const reader = 'did:plc:' + 'a'.repeat(24);
+  const otherSession = await service.request('/auth/session', {principal:'did:plc:' + 'b'.repeat(24), days:1});
+  const other = new JeraClient(storeOrigin, otherSession.session.token);
+  const shared = (await other.mutate('createAudience', {name:'Thread test', kind:'shared'})).result.id;
+  await other.mutate('setAudienceMember', {audience:shared, principal:reader, access:'read'});
+  latest.shared = (await other.mutate('publishPost', {intent:intentId(), body:'Synthetic shared post', visibility:'private', audience:shared, parent:null})).result.id;
+  latest.revokeShared = () => other.mutate('removeAudienceMember', {audience:shared, principal:reader});
   return latest;
 }
 
@@ -163,6 +170,18 @@ async function measureConversation(browser, siteOrigin, latest) {
   } finally { await context.close(); }
 }
 
+async function holdNextPostRead(context) {
+  let release, started;
+  const held = new Promise(resolve => { release = resolve; });
+  const requested = new Promise(resolve => { started = resolve; });
+  await context.route(gatewayOrigin + '/q/postById', async route => {
+    started();
+    await held;
+    await route.continue().catch(() => {});
+  }, {times:1});
+  return {requested, release};
+}
+
 async function checkThreadHandoff(browser, siteOrigin, latest) {
   const context = await browser.newContext({viewport:{width:390,height:844}, serviceWorkers:'block'});
   await context.route('https://**/*', route => route.abort());
@@ -185,6 +204,8 @@ async function checkThreadHandoff(browser, siteOrigin, latest) {
     await at('login').click();
     await at('header-experience-public').click();
     const row = at('post-row-' + latest.public);
+    await row.waitFor();
+    const head = await holdNextPostRead(context);
     await page.evaluate(id => {
       window.threadFirstFrame = new Promise(resolve => {
         const observer = new MutationObserver(() => {
@@ -196,11 +217,20 @@ async function checkThreadHandoff(browser, siteOrigin, latest) {
         observer.observe(document.body, {childList:true, subtree:true});
       });
     }, latest.public);
-    await row.click();
+    try {
+      await row.click();
+      await head.requested;
+      await page.waitForURL('**/thread/' + latest.public, {timeout:3000});
+      await at('thread-body-' + latest.public).waitFor({timeout:3000});
+      assert.equal(await page.evaluate(() => window.threadFirstFrame), true, 'the first thread DOM includes the tapped body before the lookup returns');
+      assert.equal(await at('thread-loading').count(), 0);
+      assert.equal(await at('opening-conversation').count(), 0);
+      assert.equal(await at('reply').isDisabled(), true);
+      assert.equal(await at('thread-reply-entry-' + latest.public).isDisabled(), true);
+    } finally {
+      head.release();
+    }
     await requested;
-    await page.waitForURL('**/thread/' + latest.public);
-    await at('thread-body-' + latest.public).waitFor();
-    assert.equal(await page.evaluate(() => window.threadFirstFrame), true, 'the first destination DOM includes the selected body');
     await at('replies-loading').waitFor();
     assert.equal(await at('thread-body-' + latest.reply).count(), 0);
     releaseReplies();
@@ -218,35 +248,56 @@ async function checkThreadHandoff(browser, siteOrigin, latest) {
     await row.waitFor();
 
     await context.unroute(gatewayOrigin + '/q/threadPosts');
-    let cancelledRequest;
-    const cancelled = new Promise(resolve => { cancelledRequest = resolve; });
-    let releaseCancelled;
-    const cancelledHold = new Promise(resolve => { releaseCancelled = resolve; });
-    await context.route(gatewayOrigin + '/q/postById', async route => {
-      cancelledRequest();
-      await cancelledHold;
-      await route.continue().catch(() => {});
-    });
+    const cancelled = await holdNextPostRead(context);
     try {
       await row.click();
-      await at('opening-conversation').waitFor();
-      await cancelled;
-      assert.equal(await row.isVisible(), true, 'keep the feed populated while checking the selected post');
+      await cancelled.requested;
+      await at('thread-body-' + latest.public).waitFor();
+      assert.equal(await at('reply').isDisabled(), true, 'opening the same row again needs its own verdict');
+      await at('back').click();
       await at('header-experience-private').click();
       await at('post-row-' + latest.private).waitFor();
     } finally {
-      releaseCancelled();
+      cancelled.release();
     }
     await page.waitForLoadState('networkidle');
-    assert.equal(new URL(page.url()).pathname, '/', 'a late Public thread cannot navigate away from Personal');
+    assert.equal(new URL(page.url()).pathname, '/', 'a late head cannot reopen a dismissed thread');
     assert.equal(await at('thread-frame').count(), 0);
+
+    const privateHead = await holdNextPostRead(context);
+    try {
+      await at('post-row-' + latest.shared).click();
+      await privateHead.requested;
+      await at('thread-body-' + latest.shared).waitFor({timeout:3000});
+      await latest.revokeShared();
+    } finally {
+      privateHead.release();
+    }
+    await at('thread-unavailable').waitFor();
+    assert.equal(await at('thread-body-' + latest.shared).count(), 0, 'revoking the grant withdraws the preview');
+    await at('back').click();
+    await at('post-row-' + latest.shared).waitFor({state:'hidden'});
+
+    await at('header-experience-public').click();
+    await row.waitFor();
+    const direct = await holdNextPostRead(context);
+    try {
+      await page.goto(siteOrigin + '/thread/' + latest.public, {waitUntil:'commit'});
+      await direct.requested;
+      await at('thread-loading').waitFor({timeout:3000});
+      assert.equal(await at('thread-body-' + latest.public).count(), 0, 'an unverified direct link has no feed-tap preview');
+    } finally {
+      direct.release();
+    }
+    await at('thread-body-' + latest.public).waitFor();
+    await at('back').click();
     await at('header-experience-bluesky').click();
     await page.waitForURL('**/');
     await page.getByRole('tab', {name:'Bluesky', selected:true}).waitFor();
     await page.goto(siteOrigin + '/thread/01ZZZZZZZZZZZZZZZZZZZZZZZZ');
     await at('thread-unavailable').waitFor();
     assert.equal(await at('thread-loading').count(), 0, 'an unresolved deep link leaves the loading state');
-    console.log('PASS: held descendants, first thread DOM, reply-sheet continuity, stale navigation after switching tabs, and missing thread deep link.');
+    console.log('PASS: immediate feed-to-thread DOM, delayed replies and retry, reply sheet, dismissal, private revocation and deep link.');
   } finally {
     releaseReplies();
     await context.close();
