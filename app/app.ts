@@ -1,6 +1,6 @@
 import type { Answer, Sources, Store, Storage } from './app.contract.d.ts';
 import { accessSession, forgetAccess, refused, type Access } from './access-session.ts';
-import { rememberedSession, validAccess } from './remembered-session.ts';
+import { accessReadyForReads, rememberedSession, validAccess } from './remembered-session.ts';
 import { parseLoginInput } from './login-input.ts';
 import { loadAccountProfile, readCachedAccountProfile } from './account-profile.ts';
 import { resolveAudienceIdentity } from './audience-identity.ts';
@@ -10,6 +10,7 @@ import { measureBlueskyPost, openBluesky, saveBluesky, sendBluesky } from './blu
 import { accountExperience, getExperienceSnapshot } from './experience-store.ts';
 import { preparePrivateWriting } from './private-writing.ts';
 import { selectedView, writingPolicy, viewChoices, prepareViewDraft, assertDraftContext, adoptLegacyPublicReply } from './view-context.ts';
+import { beginPublicRead, grantFingerprint, postAge, readPublicPage, writePublicPage } from './public-feed-cache.ts';
 import { readTimeline } from './feed-page.ts';
 import { earlierPublicDrafts, copyEarlierPublicDraft } from './earlier-drafts.ts';
 
@@ -80,7 +81,12 @@ function transport(session: Access | null, store: Store, principal: string): Req
   const check=()=>{if(store.get(sessionKey)!==raw)reject('E_STALE','The account changed while the request was in flight.');};
   return async (kind,operation,args,id) => {
     check();
-    const response=await fetch(`${origin}/${kind}/${encodeURIComponent(operation)}`,{method:'POST',headers:{'content-type':'application/json',authorization:`Bearer ${token}`},body:JSON.stringify(kind==='m'?{id:id||newIntent(),args}:{args}),exactTimeout:15000});
+    const response=await fetch(`${origin}/${kind}/${encodeURIComponent(operation)}`,{method:'POST',headers:{'content-type':'application/json',authorization:`Bearer ${token}`},body:JSON.stringify(kind==='m'?{id:id||newIntent(),args}:{args}),exactTimeout:15000}).catch(error => {
+      // A rejected browser fetch is a TypeError. JSON/projection errors below
+      // and explicit permission refusals must never admit an offline preview.
+      if (error.name === 'TypeError' || error.kind === 'Network' || error.kind === 'Timeout') reject('E_NETWORK','Could not reach Jera.');
+      throw error;
+    });
     if (response.status === 401 || response.status === 403) {
       check();
       const error = await response.json().catch(() => null);
@@ -121,6 +127,19 @@ async function authorize(store: Store, handle: string, posting = false) {
   } finally {
     if (store.get(pendingKey) === pending) await prepareLogin(store, true);
   }
+}
+
+const publicPagePath = 'app:/data/' + storageKey(origin) + '-public-page.json';
+function publicGrant(store: Store, principal: string): string {
+  if (!isActor(store, principal)) return '';
+  try {
+    const device = JSON.parse(store.get(sessionKey + '-device') || 'null');
+    if (device) return device.principal === principal ? device.credential : '';
+    return JSON.parse(store.get(sessionKey) || '{}').token || '';
+  } catch { return ''; }
+}
+function emptyPage(principal: string, viewId: string, visit: number, cursor = '', focus = '', readAt = 0) {
+  return {principal, viewId, visit, entry:0, cursor, focus, readAt, offline:false, keepHeadOnError:false, headRecord:'', next:'', partial:false, authorIds:[], posts:[], available:false};
 }
 
 const sources: Sources = {
@@ -192,10 +211,21 @@ const sources: Sources = {
       return {principal,audienceId,audienceLabel:audience.kind==='owner'?(audience.name==='Only me'?'Only me':`${audience.name} · only you`):`${audience.name} · shared`,available:true};
     });
   },
+  rememberedView: async ([browser, now], store, storage) => {
+    const empty = {principal:'', mode:'', canRead:false};
+    let session: Access | null;
+    try { session = JSON.parse(store.get(sessionKey) || 'null'); } catch { return empty; }
+    if (!validAccess(session, now)) return empty;
+    const mode = await draftsFor(store, storage, session.principal).rememberedMode();
+    if (!mode || !isActor(store, session.principal)) return empty;
+    const device = JSON.parse(store.get(sessionKey + '-device') || 'null');
+    const canRead = device?.principal === session.principal && accessReadyForReads(session, now, browser);
+    return {principal:session.principal, mode, canRead};
+  },
   experienceSnapshot: async ([principal],store,storage) => {
     if(!isActor(store,principal))return {principal:'',mode:'private',revision:0};
     try {const state=(await experienceFor(store,storage,principal)).getSnapshot();return isActor(store,principal)?{principal,...state}:{principal:'',mode:'private',revision:0};}
-    catch {return {principal:'',mode:'private',revision:0};}
+    catch {return {principal:isActor(store,principal)?principal:'',mode:'bluesky',revision:0};}
   },
   changeExperience: async ([principal,mode,now],store,storage) => {
     if(mode!=='public' && mode!=='private' && mode!=='bluesky')reject('E_INPUT','Unknown experience.');
@@ -246,8 +276,30 @@ const sources: Sources = {
     const local=draftsFor(store,storage,principal);assertDraftContext(selectedView(mode),await local.get(scope));const draft=await local.save(scope,body,revision,await editedDraft(local,scope,audience,body,fields)); actor(store,principal);
     return draftEnvelope(principal,scope,draft);
   },
+  savedPublicPage: async ([principal, visit, now], store, storage) => {
+    const grant = publicGrant(store, principal);
+    const empty = emptyPage('', 'public', visit);
+    if (!grant) return empty;
+    const page = await readPublicPage(storage, publicPagePath, await grantFingerprint(grant), principal, visit, now);
+    return page && publicGrant(store, principal) === grant ? page : empty;
+  },
+  feedPage: async ([principal, viewId, cursor, visit, entry, browser, now], store, storage, native) => {
+    const grant = viewId === 'public' && !cursor ? publicGrant(store, principal) : '';
+    const ticket = grant ? beginPublicRead() : 0;
+    const page = await sources.loadPosts([principal,viewId,cursor,'',visit,browser,now,false,''],store,storage,native);
+    if (grant && publicGrant(store, principal) === grant) {
+      const fingerprint = await grantFingerprint(grant);
+      if (page.offline) {
+        const cached = await readPublicPage(storage, publicPagePath, fingerprint, principal, visit, now);
+        if (cached && publicGrant(store, principal) === grant) return {...cached, offline:true};
+      } else {
+        await writePublicPage(storage, publicPagePath, fingerprint, ticket, page.available ? page : null);
+      }
+    }
+    return {...page, entry};
+  },
   loadPosts: async ([principal,viewId,cursor,focus,visit,browser,now,headOnly,headRecord],store,storage,native) => {
-    if(viewId==='bluesky' || !isActor(store,principal))return {principal:'',viewId,cursor,focus,visit,readAt:now,keepHeadOnError:false,headRecord:'',next:'',partial:false,authorIds:[],posts:[],available:false};
+    if(viewId==='bluesky' || !isActor(store,principal))return emptyPage('', viewId, visit, cursor, focus, now);
     try {return await using(store,now,browser,async db=>{
       const request=transport(db,store,principal);
       const page=await readTimeline(request,selectedView(viewId),cursor,focus,headOnly,headRecord);
@@ -263,19 +315,18 @@ const sources: Sources = {
         const name=displayName(p.author);
         const parentAuthor=parent ? displayName(parent.author) : '';
         const audienceLabel=audience ? (audience.kind==='owner' ? 'Only me' : (audience.name==='Private' ? 'Personal' : audience.name)+' · shared') : headOnly ? '' : 'Personal';
-        const elapsed=Math.max(0,now-p.at),minutes=Math.floor(elapsed/60000);
-        const stamp=minutes<1?'now':minutes<60?`${minutes}m`:minutes<1440?`${Math.floor(minutes/60)}h`:`${Math.floor(minutes/1440)}d`;
+        const stamp=postAge(p.at,now);
         let detail={purpose:'',references:[] as {id:string;uri:string;revision:string}[]};
         if(!p.deleted&&p.lexicon==='contribution.v1'&&p.payloadJson){const value=JSON.parse(p.payloadJson);detail={purpose:value.purpose,references:value.references.map((r:any,i:number)=>({id:`${p.id}-${i}`,uri:r.uri,revision:r.revision||''}))};}
         return {...detail,feed,audienceLabel,id:p.id,network:false,missingParent:false,images:[],embedUrl:'',embedLabel:'',sourceUrl:'',canDelete:p.author===principal&&!p.deleted,deleted:!!p.deleted,parentAuthor,parentPrincipal:parent?.author||'',parentPublic:parent?.visibility==='public',publicReplies,readableReplies,root:p.root||'',parent:p.parent||'',principal:p.author,avatar:profile?.avatar||'',audience:p.audience||'',at:p.at,visibility:p.visibility,author:name,usesHandle:profile?.usesHandle ?? false,handle:profile?.handle||'',initial:name.slice(0,1).toUpperCase(),body:p.deleted?"This post was deleted.":p.body,stamp};
       });
-      return {principal,viewId,cursor,focus,visit,readAt:now,keepHeadOnError:false,headRecord:page.headRecord ?? headRecord,next,partial,authorIds:ids,posts,available:true};
+      return {principal,viewId,cursor,focus,visit,entry:0,readAt:now,offline:false,keepHeadOnError:false,headRecord:page.headRecord ?? headRecord,next,partial,authorIds:ids,posts,available:true};
     });} catch (error) {
       // A failed enrichment read can keep the separately authorized body.
       // Explicit denials and identity changes close the whole conversation.
       const refusal=(error as {refusal?:{code?:string}})?.refusal;
       const keepHeadOnError=!!headRecord && (!refusal || refusal.code==='E_NETWORK');
-      return {principal:isActor(store,principal)?principal:'',viewId,cursor,focus,visit,readAt:now,headRecord,keepHeadOnError,next:'',partial:false,authorIds:[],posts:[],available:false};
+      return {principal:isActor(store,principal)?principal:'',viewId,cursor,focus,visit,entry:0,readAt:now,offline:refusal?.code==='E_NETWORK' || refusal?.code==='E_OFFLINE' || ['Timeout','Network'].includes((error as {kind:string}).kind),headRecord,keepHeadOnError,next:'',partial:false,authorIds:[],posts:[],available:false};
     }
   },
   loadEarlierDrafts: async ([principal,active,now,browser],store,storage,native) => {
@@ -318,6 +369,7 @@ const sources: Sources = {
     const response=await transport(db,store,principal)('m','deletePost',{id},newIntent());
     if(response.state==='failed')throw refused(response.why);
     if(response.state!=='sent'||response.result?.id!==id||response.result?.deleted!==true)reject('E_NETWORK','Could not confirm deletion. Try again.');
+    if (response.result.visibility === 'public') await writePublicPage(storage, publicPagePath, '', beginPublicRead(), null);
     actor(store,principal);return {state:'sent',id};
   }),
   loadAudience: async ([principal,browser,now],store,storage,native) => {
@@ -367,8 +419,10 @@ const sources: Sources = {
   }),
   accountProfile: ([principal], store, storage) => loadAccountProfile(principal, storage),
   logout: async ([now, browser], store, storage, native) => {
+    const clear = writePublicPage(storage, publicPagePath, '', beginPublicRead(), null);
     const retireAccess = () => forgetAccess(store, sessionKey, authRequest);
     if (!await rememberedSession(store, sessionKey, authRequest).logout(retireAccess)) await retireAccess();
+    await clear;
     return { state: 'sent', id: '' };
   },
   loginInput: ([input]) => parseLoginInput(input),

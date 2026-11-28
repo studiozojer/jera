@@ -62,8 +62,210 @@ async function seed(tmp) {
   const shared = (await other.mutate('createAudience', {name:'Thread test', kind:'shared'})).result.id;
   await other.mutate('setAudienceMember', {audience:shared, principal:reader, access:'read'});
   latest.shared = (await other.mutate('publishPost', {intent:intentId(), body:'Synthetic shared post', visibility:'private', audience:shared, parent:null})).result.id;
+  latest.addPublic = async () => (await owner.mutate('publishPost', {intent:intentId(), body:'Saved preview test', visibility:'public', audience:null, parent:null})).result.id;
+  latest.remove = id => owner.mutate('deletePost', {id});
   latest.revokeShared = () => other.mutate('removeAudienceMember', {audience:shared, principal:reader});
   return latest;
+}
+
+// Hold a real request so that finding a row demonstrates which source supplied it.
+async function holdRequest(context, path) {
+  const url = gatewayOrigin + path;
+  let start, release;
+  const started = new Promise(resolve => { start = resolve; });
+  const gate = new Promise(resolve => { release = resolve; });
+  const handler = async route => {
+    if (route.request().method() === 'POST') {
+      start();
+      await gate;
+    }
+    await route.continue().catch(() => {});
+  };
+  await context.route(url, handler);
+  return {
+    get started() {
+      return new Promise((resolve,reject) => {
+        const timer = setTimeout(() => reject(new Error('No request to ' + path)), 6000);
+        started.then(() => { clearTimeout(timer); resolve(); });
+      });
+    },
+    async release() {
+      release();
+      await context.unroute(url, handler);
+    }
+  };
+}
+
+async function checkRememberedTabs(browser, siteOrigin, latest) {
+  const context = await browser.newContext({viewport:{width:390,height:844}, serviceWorkers:'block'});
+  await context.route('https://**/*', route => route.abort());
+  const page = await context.newPage();
+  const tab = mode => page.getByTestId('header-experience-' + mode);
+  const row = id => page.getByTestId('post-row-' + id);
+  const settled = async () => {
+    await page.waitForFunction(() => document.querySelector('[role=tablist]')?.getAttribute('aria-busy') !== 'true');
+    await page.waitForLoadState('networkidle');
+  };
+  try {
+    const temporary = await latest.addPublic();
+    await page.goto(siteOrigin);
+    await page.getByTestId('handle').fill('owner.test');
+    await page.getByTestId('login').click();
+    await tab('public').click();
+    await row(temporary).waitFor();
+    await settled();
+    const stream = page.getByTestId('stream');
+    await stream.evaluate(el => { el.scrollTop = 320; });
+    await page.waitForFunction(() => document.querySelector('[data-testid=stream]').scrollTop === 320);
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await tab('private').click();
+    await row(latest.private).waitFor();
+    await settled();
+    const warm = await holdRequest(context, '/q/feedRoots');
+    try {
+      await tab('public').click();
+      await warm.started;
+      await row(temporary).waitFor({timeout:2000});
+      assert.equal(await row(latest.private).count(), 0);
+      assert.ok(await stream.evaluate(el => Math.abs(el.scrollTop - 320) < 8), 'Public retained its scroll position');
+    } finally { await warm.release(); }
+    await settled();
+
+    const auth = await holdRequest(context, '/oauth/device/session');
+    const fresh = await holdRequest(context, '/q/feedRoots');
+    try {
+      await page.reload({waitUntil:'commit'});
+      await auth.started;
+      await page.getByRole('tab', {name:'Public',selected:true}).waitFor({timeout:2000});
+      assert.equal(await tab('private').isDisabled(), true);
+      assert.equal(await page.getByTestId('sky-composer').count(), 0);
+      assert.equal(await row(temporary).count(), 0);
+      console.log('PASS: saved tab shell while account verification is held.');
+      await auth.release();
+      await fresh.started;
+      await row(temporary).waitFor({timeout:2000});
+      assert.ok(await row(temporary).evaluate(el => {
+        const row = el.getBoundingClientRect();
+        const port = el.closest('[data-testid=stream]').getBoundingClientRect();
+        return row.bottom > port.top && row.top < port.bottom;
+      }), 'a saved first post is inside the viewport before the fresh page arrives');
+      await latest.remove(temporary);
+      console.log('PASS: newest Public post visible from the device copy before the fresh page returns.');
+    } finally { await auth.release(); await fresh.release(); }
+    await row(temporary).waitFor({state:'hidden'});
+    await row(latest.public).waitFor();
+    await settled();
+
+    await tab('private').click();
+    await row(latest.private).waitFor();
+    await settled();
+    await tab('public').click();
+    await row(latest.public).waitFor();
+    await settled();
+    const personal = await holdRequest(context, '/q/feedRoots');
+    try {
+      await tab('private').click();
+      await personal.started;
+      await row(latest.private).waitFor({timeout:2000});
+      assert.equal(await row(latest.shared).count(), 0, 'shared membership is checked again after leaving Personal');
+    } finally { await personal.release(); }
+    await row(latest.shared).waitFor();
+    await settled();
+    const resumePrivate = await holdRequest(context, '/oauth/device/session');
+    const readPrivate = await holdRequest(context, '/q/feedRoots');
+    try {
+      await page.reload({waitUntil:'commit'});
+      await Promise.all([resumePrivate.started,readPrivate.started]);
+      const received = page.waitForResponse(response => response.url().endsWith('/q/feedRoots'));
+      await readPrivate.release();
+      await received;
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      assert.equal(await row(latest.private).count(), 0, 'a fresh Personal response cannot paint before identity restoration');
+      assert.equal(await row(latest.shared).count(), 0);
+    } finally { await readPrivate.release(); await resumePrivate.release(); }
+    await row(latest.shared).waitFor();
+    await tab('public').click();
+    await row(latest.public).waitFor();
+    await settled();
+    await context.route(gatewayOrigin + '/q/feedRoots', route => route.abort('internetdisconnected'));
+    await page.reload();
+    await page.getByTestId('retry-saved-posts').waitFor({timeout:4000}).catch(async error => {
+      throw new Error('Offline ' + await page.getByRole('tab',{selected:true}).textContent() + ' result: ' + (await page.locator('[role=tabpanel]').innerText()).slice(0, 160), {cause:error});
+    });
+    assert.equal(await row(temporary).count(), 0, 'offline refresh cannot revive a deleted post');
+    await row(latest.public).waitFor();
+    await context.unroute(gatewayOrigin + '/q/feedRoots');
+    await stream.evaluate(el => el.scrollTo(0, el.scrollHeight));
+    await page.getByTestId('retry-saved-posts').click();
+    await stream.evaluate(el => el.scrollTo(0, el.scrollHeight));
+    await page.getByTestId('older-posts').click();
+    await page.getByTestId('newer-posts').waitFor();
+    await row(latest.public).waitFor({state:'hidden'});
+    // Windowed rows can be recycled in a different DOM order. Remember the
+    // leading visible row, the same anchor a reader can recognize on return.
+    const visibleRow = await page.waitForFunction(() => {
+      const stream = document.querySelector('[data-testid=stream]');
+      const port = stream.getBoundingClientRect();
+      const rows = [...stream.querySelectorAll('[data-testid^="post-row-"]')]
+        .map(row => ({id:row.dataset.testid,rect:row.getBoundingClientRect()}))
+        .filter(({rect}) => rect.height > 0 && rect.top >= port.top && rect.top < port.bottom);
+      return rows.sort((a,b) => a.rect.top-b.rect.top)[0]?.id;
+    });
+    const olderId = await visibleRow.jsonValue();
+    await tab('private').click();
+    await row(latest.private).waitFor();
+    await tab('public').click();
+    await page.getByTestId(olderId).waitFor();
+    assert.equal(await row(latest.public).count(), 0, 'Public stayed on its older page');
+    await stream.evaluate(el => el.scrollTo(0, el.scrollHeight));
+    await page.getByTestId('newer-posts').click();
+    await row(latest.public).waitFor();
+    // Deliver multiple taps without giving the first local vault write time to settle.
+    await page.evaluate(() => {
+      for (const view of ['private','bluesky','public']) document.querySelector('[data-testid=header-experience-' + view + ']').click();
+    });
+    await settled();
+    await page.reload();
+    await page.getByRole('tab',{name:'Public',selected:true}).waitFor();
+    await row(latest.public).waitFor();
+    await page.getByTestId('account-avatar').click();
+    await page.getByTestId('logout').click();
+    await page.waitForURL('**/');
+    await page.getByTestId('handle').waitFor();
+    await settled();
+    await page.reload();
+    await page.getByTestId('handle').waitFor();
+    assert.equal(await page.locator('[data-testid^="post-row-"]').count(), 0, 'a signed-out launch has no cached rows');
+    const newGrant = await holdRequest(context, '/q/feedRoots');
+    try {
+      await page.getByTestId('handle').fill('owner.test');
+      await page.getByTestId('login').click();
+      await newGrant.started;
+      assert.equal(await row(latest.public).count(), 0, 'a new sign-in cannot adopt the earlier grant’s saved page');
+    } finally { await newGrant.release(); }
+    await row(latest.public).waitFor();
+    await tab('private').click();
+    await row(latest.private).waitFor();
+    await settled();
+    let rejectSession;
+    const deny = new Promise(resolve => { rejectSession = resolve; });
+    await context.route(gatewayOrigin + '/oauth/device/session', async route => {
+      if (route.request().method() !== 'POST') return route.continue();
+      await deny;
+      await route.fulfill({status:401, headers:{'access-control-allow-origin':siteOrigin},
+        json:{denied:{code:'E_AUTH',message:'Fixture grant revoked'}}});
+    });
+    try {
+      const received = page.waitForResponse(response => response.url().endsWith('/q/feedRoots'), {timeout:6000});
+      await page.reload({waitUntil:'commit'});
+      await received;
+      assert.equal(await row(latest.shared).count(), 0);
+    } finally { rejectSession(); }
+    await page.getByTestId('handle').waitFor();
+    assert.equal(await page.locator('[data-testid^="post-row-"]').count(), 0);
+    console.log('PASS: older page, rapid reselection, logout, new-grant isolation and denied Personal restoration.');
+    console.log('PASS: warm tab rows and scroll, selective shared revalidation, deletion and offline replacement.');
+  } finally { await context.close(); }
 }
 
 async function measure(browser, siteOrigin, latest, delayMs) {
@@ -104,7 +306,9 @@ async function measure(browser, siteOrigin, latest, delayMs) {
         await page.waitForFunction(id => {
           const rect = document.querySelector('[data-testid="post-row-' + id + '"]')?.getBoundingClientRect();
           return rect && rect.height > 0 && rect.top < innerHeight && rect.bottom > 0;
-        }, latest[mode], {polling:'raf'});
+        }, latest[mode], {polling:'raf',timeout:5000}).catch(async error => {
+          throw new Error(journey + ' expected ' + mode + ', selected ' + await page.getByRole('tab',{selected:true}).textContent(), {cause:error});
+        });
         const firstRowMs = Math.round(performance.now() - start);
         const requests = events.filter(e => e.start >= start).map(e => ({
           endpoint:e.endpoint, startMs:Math.round(e.start - start), endMs:Math.round(e.end - start)
@@ -112,6 +316,7 @@ async function measure(browser, siteOrigin, latest, delayMs) {
         samples.push({pass, delayMs, journey, firstRowMs, requests});
         console.log(JSON.stringify({pass,delayMs,journey,firstRowMs}));
         // Let independent resources finish before the next navigation.
+        await page.waitForFunction(() => document.querySelector('[role=tablist]')?.getAttribute('aria-busy') !== 'true');
         await page.waitForLoadState('networkidle');
       }
     }
@@ -280,6 +485,7 @@ async function checkThreadHandoff(browser, siteOrigin, latest) {
 
     await at('header-experience-public').click();
     await row.waitFor();
+    await page.waitForFunction(() => document.querySelector('[role=tablist]')?.getAttribute('aria-busy') !== 'true');
     const direct = await holdNextPostRead(context);
     try {
       await page.goto(siteOrigin + '/thread/' + latest.public, {waitUntil:'commit'});
@@ -327,6 +533,7 @@ try {
   }
   const latest = await seed(tmp);
   browser = await chromium.launch({executablePath:browserBinary().executable});
+  await checkRememberedTabs(browser, 'http://127.0.0.1:' + server.address().port, latest);
   await checkThreadHandoff(browser, 'http://127.0.0.1:' + server.address().port, latest);
   const conversationSamples = await measureConversation(browser, 'http://127.0.0.1:' + server.address().port, latest);
   const samples = [];
