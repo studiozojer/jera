@@ -135,3 +135,47 @@ test "a private audience grants and revokes DID access through the real store"
   tap "audience-remove-did:plc:bbbbbbbbbbbbbbbbbbbbbbbb"
   clock settle
   expect tree missing "audience-member-did:plc:bbbbbbbbbbbbbbbbbbbbbbbb"
+
+test "replies and their previews open their own thread pages"
+  type "handle" "owner.test"
+  clock data
+  tap "login"
+  authorize
+  clock settle
+  tap "header-experience-public"
+  clock settle
+  tap "feed-write"
+  clock settle
+  type "composer" "A root for reply navigation"
+  clock settle
+  tap "post"
+  clock settle
+  expect state threadFocus == state published.id
+  tap "reply"
+  clock settle
+  type "composer" "First-level reply for navigation"
+  clock settle
+  tap "post"
+  clock settle
+  expect state threadFocus != state published.id
+  tap "First-level reply for navigation"
+  clock settle
+  expect state threadFocus == state published.id
+  expect tree has "parent-thread"
+  tap "reply"
+  clock settle
+  type "composer" "Second-level reply for navigation"
+  clock settle
+  tap "post"
+  clock settle
+  expect state threadFocus != state published.id
+  tap "back"
+  clock settle
+  expect state threadFocus == state posts.0 .id
+  tap "Second-level reply for navigation"
+  clock settle
+  expect state threadFocus == state published.id
+  expect tree has "parent-thread"
+  tap "back"
+  clock settle
+  expect state threadFocus == state posts.0 .id

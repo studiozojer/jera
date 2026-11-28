@@ -1,6 +1,6 @@
 use spaceSm, spaceMd, spaceLg, spaceXxl, radiusMd, radiusFull, minTouchTarget from "./dao.contract"
 use WhyteSm, WhyteXs, QuietAction from "./dao.contract"
-use Post, PostContent, PostAvatar, Author, PostActions from "./post.contract"
+use Post, PostContent, PostAvatar, Author, PostActions, bylineLabel from "./post.contract"
 use Action from "./dao/actions.contract"
 use AccountAvatar from "./signin.contract"
 
@@ -50,11 +50,14 @@ component ThreadRow
     posts: Post[]
     reply: action
     remove: action
+    open: action
     context: string
     clearance: number
     continued: bool
   view
-    row id=`thread-${context}-${post.id}` gap=spaceMd() align-items="stretch" position="relative" scroll-margin-top=clearance scroll-margin-bottom="6rem"
+    row id=`thread-${context}-${post.id}` press=open(post.id) role="link" aria-label=`Open thread by ${bylineLabel(post)}: ${post.body.slice(0, 64)}` tabindex=0 class=Action border-radius=0 gap=spaceMd() align-items="stretch" position="relative" scroll-margin-top=clearance scroll-margin-bottom="6rem"
+      :hover
+        background-color="transparent"
       // The avatar rail and reading text follow the same text-size scaling.
       PostAvatar(post=post)
       if continued
@@ -83,12 +86,12 @@ component ThreadBranch
   derive moreCount = children.length > 1 ? children.length : deeper
   view
     article padding-top=spaceLg() padding-right=spaceLg() padding-bottom="dao.space.xs" padding-left=spaceLg() border-top="1px solid bd.primary" display="flex" flex-direction="column"
-      ThreadRow(remove=remove, post=post, posts=posts, mode=mode, reply=reply, context=context, clearance=clearance, continued=(children.length > 0))
+      ThreadRow(remove=remove, open=open, post=post, posts=posts, mode=mode, reply=reply, context=context, clearance=clearance, continued=(children.length > 0))
       if children.length > 0
         column margin-left=spaceXxl() padding-top=spaceSm() position="relative"
           // Elbow joins the parent's avatar rail to its child's avatar.
           box aria-hidden=true pointer-events="none" position="absolute" left="1.125rem" margin-left=(0 - spaceXxl()) top=0 width=spaceMd() height="1.125rem" padding-top=spaceSm() border-left="1px solid bd.primary" border-bottom="1px solid bd.primary" border-bottom-left-radius=radiusMd()
-          ThreadRow(remove=remove, post=preview, posts=posts, mode=mode, reply=reply, context=context, clearance=clearance, continued=(moreCount > 0))
+          ThreadRow(remove=remove, open=open, post=preview, posts=posts, mode=mode, reply=reply, context=context, clearance=clearance, continued=(moreCount > 0))
           if moreCount > 0
             row padding-top=spaceSm() position="relative"
               box aria-hidden=true pointer-events="none" position="absolute" left="1.125rem" top=0 height=spaceSm() width=1 background-color="bd.primary"
