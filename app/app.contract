@@ -40,6 +40,13 @@ shape PostProfiles
   viewId: string
   profiles: Profile[]
 
+// A verified head has no counts or audience name yet. Keep the feed's label
+// and counts until the thread details arrive without replacing its fresh body.
+fn withFeedDetails(post: Post, feedRow: Post[]): Post = match feedRow.filter(p => p.id == post.id and not post.deleted and p.audience == post.audience and p.visibility == post.visibility).at(0) {
+  case some(row) => Post(post, audienceLabel=row.audienceLabel, publicReplies=row.publicReplies, readableReplies=row.readableReplies),
+  case none => post
+}
+
 fn refreshedName(people: Profile[], did: string, fallback: string): string = match people.filter(p => p.principal == did and p.handle != "").at(0) { case some(p) => p.name, case none => fallback }
 fn attributedPost(post: Post, people: Profile[]): Post = match people.filter(p => p.principal == post.principal and p.handle != "").at(0) {
   case some(p) => Post(post, author=p.name, initial=p.name.slice(0, 1).toUpperCase(), handle=p.handle, usesHandle=p.usesHandle, avatar=p.avatar, parentAuthor=refreshedName(people, post.parentPrincipal, post.parentAuthor)),
@@ -68,6 +75,9 @@ shape Ack
   state: string
   id: string
 shape Timeline
+  headRecord: string
+  readAt: number
+  keepHeadOnError: bool
   visit: number
   cursor: string
   focus: string
@@ -270,7 +280,7 @@ component App
   derive selectedFeed = currentExperience.principal == account.principal and currentExperience.mode != "" ? currentExperience.mode : "bluesky"
   derive linkedThread = match stack(nav).filter(r => r.name == "thread").at(0) { case some(r) => r.params.id, case none => "" }
   resource linkedContext = threadView(account.principal, selectedFeed == "bluesky" ? linkedThread : "", page.navigationType != "", dataNow) as shape Ack else empty()
-  derive mode = selectedFeed == "bluesky" and linkedThread != "" and linkedContext.id == linkedThread ? linkedContext.state : selectedFeed
+  derive mode = selectedFeed == "bluesky" and linkedThread != "" and linkedContext.id == linkedThread and linkedContext.state != "" ? linkedContext.state : selectedFeed
   resource skyAccess = skyPermission(mode == "bluesky" ? account.principal : "") as shape SkyPermission else empty()
   mutation skyEnabled as shape Ack refreshes skyAccess
   derive skyAllowed = skyAccess.principal == account.principal and skyAccess.enabled
@@ -349,19 +359,42 @@ component App
   state feedCursors: string[] = []
   state revealPage = false
   derive pageCursor = match feedCursors.at(feedCursors.length - 1) { case some(c) => c, case none => "" }
-  derive threadFocus = top(nav).name == "thread" ? top(nav).params.id : (top(nav).name == "compose" ? replyTo : "")
+  state feedThreadKey = ""
+  derive threadStack = stack(nav).filter(entry => entry.name == "thread")
+  derive threadVisit = match threadStack.at(threadStack.length - 1) { case some(entry) => entry.id, case none => -1 }
+  derive activeThread = match threadStack.at(threadStack.length - 1) { case some(entry) => entry.params.id, case none => "" }
+  derive threadFocus = top(nav).name == "home" ? "" : activeThread
   derive requestedMode = pending(experienceChanged) and requestedFeed != "" ? requestedFeed : mode
-  derive queryCursor = threadFocus == "" and requestedMode == mode ? pageCursor : ""
-  resource timeline = loadPosts(account.principal, requestedMode, queryCursor, threadFocus, feedVisit, page.navigationType != "", dataNow) as shape Timeline else empty()
-  derive currentTimeline = timeline.visit == feedVisit and timeline.principal == account.principal and timeline.viewId == mode and timeline.cursor == queryCursor and timeline.focus == threadFocus
-  derive rawPosts = currentTimeline ? timeline.posts : []
-  derive authorIds = currentTimeline ? timeline.authorIds : []
+  derive queryCursor = requestedMode == mode ? pageCursor : ""
+  resource timeline = loadPosts(account.principal, requestedMode, queryCursor, "", feedVisit, page.navigationType != "", dataNow, false, "") as shape Timeline else empty()
+  resource threadHead = loadPosts(threadFocus == "" ? "" : account.principal, mode, "", threadFocus, threadVisit, page.navigationType != "", dataNow, true, "") as shape Timeline else empty()
+  derive currentHead = threadFocus != "" and threadHead.visit == threadVisit and threadHead.principal == account.principal and threadHead.viewId == mode and threadHead.focus == threadFocus
+  derive hasHead = currentHead and threadHead.available and threadHead.headRecord != ""
+  resource conversation = loadPosts(hasHead ? account.principal : "", mode, "", threadFocus, threadVisit, page.navigationType != "", threadHead.readAt, false, (hasHead ? threadHead.headRecord : "")) as shape Timeline else empty()
+  derive currentTimeline = timeline.visit == feedVisit and timeline.principal == account.principal and timeline.viewId == mode and timeline.cursor == queryCursor
+  derive currentConversation = hasHead and conversation.headRecord == threadHead.headRecord and conversation.visit == threadVisit and conversation.principal == account.principal and conversation.viewId == mode and conversation.focus == threadFocus
+  derive resolvingLinkedThread = mode == "bluesky" and (linkedContext.id != linkedThread or pending(linkedContext))
+  derive headSettled = currentHead and not pending(threadHead)
+  derive detailsSettled = currentConversation and not pending(conversation)
+  derive conversationFailed = mode == "bluesky" ? failed(linkedContext) : failed(threadHead) or (headSettled and not threadHead.available) or (hasHead and (failed(conversation) or (detailsSettled and not conversation.available)))
+  derive conversationUnavailable = mode == "bluesky" ? not resolvingLinkedThread and not failed(linkedContext) : (headSettled and threadHead.available and not hasHead) or (detailsSettled and conversation.available)
+  derive conversationLoading = not conversationFailed and not conversationUnavailable
+  derive authorIds = (currentTimeline ? timeline.authorIds : []).concat(currentConversation ? conversation.authorIds : [])
   resource postProfiles = refreshPostProfiles(account.principal, mode, authorIds, dataNow) as shape PostProfiles else empty()
   derive freshPeople = postProfiles.principal == account.principal and postProfiles.viewId == mode ? postProfiles.profiles : []
   derive people = [profile].filter(p => p.principal == account.principal).concat(freshPeople)
-  derive posts = rawPosts.map(p => attributedPost(p, people))
-  derive visiblePosts = posts
-  derive feedPosts = sortBy(posts.filter(p => p.feed), p => p.at, "desc")
+  derive feedPosts = currentTimeline ? sortBy(timeline.posts.map(p => attributedPost(p, people)), p => p.at, "desc") : []
+  derive showHeadOnly = hasHead and not failed(conversation) and (not currentConversation or conversation.keepHeadOnError)
+  derive visiblePosts = (showHeadOnly ? threadHead.posts : (currentConversation ? conversation.posts : [])).map(p => attributedPost(p, people))
+  // Reuse the live row only on the route opened by its feed tap. A fresh
+  // result (including an empty result or a refusal) takes precedence.
+  derive fromFeedTap = top(nav).name == "thread" and feedThreadKey == `${account.principal}|${mode}|${feedVisit}|${queryCursor}|${top(nav).id}`
+  derive selectedFeedRow = fromFeedTap and not failed(timeline) ? feedPosts.filter(p => p.id == threadFocus and not p.deleted) : []
+  derive previewingFeedRow = selectedFeedRow.length == 1 and not currentHead and not failed(threadHead) and pending(threadHead)
+  derive threadCards = previewingFeedRow ? selectedFeedRow : (showHeadOnly ? visiblePosts.map(p => withFeedDetails(p, selectedFeedRow)) : visiblePosts)
+  task recheckFeedRow when fromFeedTap and headSettled and selectedFeedRow.length > 0 and threadHead.posts.filter(p => p.id == threadFocus and not p.deleted).length == 0 key=threadVisit
+    after(1, refreshPosts)
+  derive posts = activeThread == "" ? feedPosts : visiblePosts
   state replyTo = ""
   state composeContextChanged = false
   state lastPosted = ""
@@ -426,7 +459,7 @@ component App
     every(15000, syncSavedDrafts)
   action syncSavedDrafts
     send draftsSynced = syncAllDrafts(account.principal, time.epochAtZero + performanceNow(), page.navigationType != "")
-  mutation published as shape Published refreshes timeline then afterPost
+  mutation published as shape Published refreshes timeline, threadHead, conversation then afterPost
   action olderPosts
     if currentTimeline and timeline.next != "" and not pending(timeline)
       feedCursors = feedCursors.concat([timeline.next])
@@ -460,12 +493,17 @@ component App
       else
         refresh timeline
   action pullToRefreshThread(entryId: number)
-    if top(nav).id == entryId and top(nav).name == "thread" and not pending(timeline)
-      refresh timeline
+    if top(nav).id == entryId and top(nav).name == "thread" and not pending(conversation)
+      refreshConversation()
+  action refreshConversation
+    if mode == "bluesky"
+      refresh linkedContext
+    refresh threadHead
+    refresh conversation
   state deleteTarget = ""
   state deleteActor = ""
   state deleteErrorShown = false
-  mutation deletedPost as shape Ack refreshes timeline
+  mutation deletedPost as shape Ack refreshes timeline, threadHead, conversation
   task deleteFailed when account.principal != "" and failed(deletedPost) and not deleteErrorShown
     after(1, showDeleteError)
   action showDeleteError
@@ -485,7 +523,7 @@ component App
       send deletedPost = deletePost(deleteActor, deleteTarget, time.epochAtZero + performanceNow(), page.navigationType != "")
     deleteTarget = ""
     deleteActor = ""
-  derive feedScroll = currentTimeline and queryCursor == "" and threadFocus == "" ? (mode == "private" ? personalScroll : (mode == "public" ? publicScroll : 0)) : 0
+  derive feedScroll = currentTimeline and queryCursor == "" ? (mode == "private" ? personalScroll : (mode == "public" ? publicScroll : 0)) : 0
   action rememberFeedScroll(left: number, offset: number)
     // A rubber-band pull is transient, not a position to restore.
     if offset >= 0 and top(nav).name == "home" and currentTimeline and queryCursor == "" and not pending(experienceChanged) and not pending(timeline)
@@ -516,7 +554,19 @@ component App
     else
       nav = top(nav).name == "compose" and composeContextChanged and url != "/write" ? (replyTo == "" ? go(nav, "/") : push(go(nav, "/"), path("thread", replyTo))) : go(nav, url)
   action openThread(id: string)
-    nav = push(nav, path("thread", id))
+    repliesNotice = -1
+    if top(nav).name == "home"
+      if not pending(experienceChanged) and account.principal != "" and feedPosts.filter(p => p.id == id).length == 1
+        let destination = push(nav, path("thread", id))
+        feedThreadKey = `${account.principal}|${mode}|${feedVisit}|${queryCursor}|${top(destination).id}`
+        nav = destination
+    else
+      nav = push(nav, path("thread", id))
+  state repliesNotice = -1
+  task slowReplies when activeThread != "" and (hasHead or previewingFeedRow) and not currentConversation and conversationLoading key=top(nav).id
+    after(150, showRepliesNotice)
+  action showRepliesNotice
+    repliesNotice = top(nav).id
   action dismiss
     recoveringEarlierDraft = false
     let previous = depth(nav) > 1 ? back(nav) : go(nav, "/")
@@ -618,8 +668,8 @@ component App
   derive audienceMemberIds = top(nav).name == "audience" and audience.principal == account.principal and audience.available ? audience.members.map(member => member.principal) : []
   resource audienceProfiles = loadAudienceProfiles(account.principal, audienceMemberIds, dataNow) as shape AudienceProfiles else empty()
   derive audienceMembers = audience.members.map(member => namedAudienceMember(member, audienceProfiles.principal == account.principal ? audienceProfiles.profiles : []))
-  mutation audienceGranted as shape Ack refreshes audience, timeline then afterAudienceGrant
-  mutation audienceRevoked as shape Ack refreshes audience, timeline
+  mutation audienceGranted as shape Ack refreshes audience, timeline, threadHead, conversation then afterAudienceGrant
+  mutation audienceRevoked as shape Ack refreshes audience, timeline, threadHead, conversation
   action openAudience
     nav = push(back(nav), "/audience")
   action editAudienceInput(value: string)
@@ -739,12 +789,12 @@ component App
                             column flex=1 flex-basis="12rem" min-width=0 gap="dao.space.xs"
                               // Clear the menu's full touch target without widening action gaps.
                               column gap=spaceSm()
-                                Author(post=item, remove=requestDelete, menuId=`stream-menu-${item.id}`, clearance=(feedHeaderHeight + spaceSm()))
+                                Author(checking=false, post=item, remove=requestDelete, menuId=`stream-menu-${item.id}`, clearance=(feedHeaderHeight + spaceSm()))
                                 column gap="dao.space.xs"
                                   if item.parent != ""
                                     text `Replying to ${item.parentAuthor}` class=WhyteXs color="tx.secondary"
                                   PostContent(post=item, bodyTestId=`body-${item.id}`)
-                              PostActions(post=item, comments=(mode == "public" ? item.publicReplies : item.readableReplies), comment=openThread(item.id), commentId=`thread-${item.id}`, commentLabel="Open conversation", context=`stream-${item.id}`, clearance=(feedHeaderHeight + spaceSm()))
+                              PostActions(commentDisabled=false, post=item, comments=(mode == "public" ? item.publicReplies : item.readableReplies), comment=openThread(item.id), commentId=`thread-${item.id}`, commentLabel="Open conversation", context=`stream-${item.id}`, clearance=(feedHeaderHeight + spaceSm()))
                       if mode != "bluesky" and (feedCursors.length > 0 or (currentTimeline and timeline.next != ""))
                         row gap=spaceSm() padding=spaceLg()
                           if feedCursors.length > 0
@@ -801,24 +851,28 @@ component App
         if entry.name == "thread" and account.principal != ""
           column navigationKey=`${entry.id}` navigationBar="none" position="absolute" inset=0 box-sizing="border-box"
             ThreadHeader(back=dismiss, compact=compact, mode=mode)
-            scroll id="conversation" testId="conversation" refresh=pullToRefreshThread(entry.id) refreshing=(top(nav).id == entry.id and pending(timeline)) aria-label="Conversation" tabindex=0 flex=1 min-height=0 width="100%" overflow-y="auto" overflow-x="hidden"
+            scroll id="conversation" testId="conversation" refresh=pullToRefreshThread(entry.id) refreshing=(top(nav).id == entry.id and pending(conversation)) aria-label="Conversation" tabindex=0 flex=1 min-height=0 width="100%" overflow-y="auto" overflow-x="hidden"
               column min-height="100%"
                 column width="100%" max-width="44rem" margin="0 auto" box-sizing="border-box" padding-right=(compact ? 0 : spaceMd()) padding-left=(compact ? 0 : spaceMd()) padding-bottom=(compact ? "5rem" : "6rem")
                   column flex-shrink=0 border-left-width=(compact ? 0 : 1) border-right-width=(compact ? 0 : 1) border-bottom-width=(compact ? 0 : 1) border-left-style="solid" border-right-style="solid" border-bottom-style="solid" border-color="bd.primary" border-bottom-left-radius=(compact ? 0 : radiusFull()) border-bottom-right-radius=(compact ? 0 : radiusFull()) testId="thread-frame"
-                    if visiblePosts.filter(p => p.id == entry.params.id).length == 0 and currentTimeline and timeline.available and not pending(timeline) and not failed(timeline)
+                    if entry.params.id == threadFocus and threadCards.filter(p => p.id == entry.params.id).length == 0 and conversationLoading
+                      text "Loading conversation…" role="status" class=WhyteSm color="tx.secondary" padding=spaceXxl() testId="thread-loading"
+                    if entry.params.id == threadFocus and threadCards.filter(p => p.id == entry.params.id).length == 0 and conversationUnavailable
                       text "Conversation unavailable." class=WhyteSm color="tx.secondary" padding=spaceXxl() testId="thread-unavailable"
-                    if mode != "bluesky" and (failed(timeline) or (currentTimeline and not timeline.available and not pending(timeline)))
-                      Button(controlId="", label="Try loading again", kind="ghost", size="medium", icon=none, disabled=false, busy=pending(timeline), press=refreshPosts, testId="retry-thread")
-                    for focused in visiblePosts.filter(p => p.id == entry.params.id) key=focused.id
+                    if entry.params.id == threadFocus and conversationFailed
+                      Button(controlId="", label="Try loading again", kind="ghost", size="medium", icon=none, disabled=false, busy=(pending(threadHead) or pending(conversation) or pending(linkedContext)), press=refreshConversation, testId="retry-thread")
+                    for focused in threadCards.filter(p => p.id == entry.params.id) key=focused.id
                       if focused.network and focused.missingParent
                         text "Earlier reply unavailable in this view" class=WhyteXs color="tx.secondary" padding=spaceLg() testId="missing-parent-context"
                       if focused.parent != ""
                         for parent in visiblePosts.filter(p => p.id == focused.parent) key=parent.id
                           button press=openThread(parent.id) testId="parent-thread" appearance="none" class=QuietAction scroll-margin-top=spaceSm() min-height=minTouchTarget() padding-left=spaceLg() padding-right=spaceLg() border-width=0 background-color="transparent" text-align="left"
                             text `Replying to ${parent.author}` color="tx.secondary" class=WhyteXs
-                      ThreadHero(remove=requestDelete, post=focused, posts=visiblePosts, reply=reply, mode=mode, context=`${entry.id}`, clearance=spaceSm())
+                      ThreadHero(checking=previewingFeedRow, remove=requestDelete, post=focused, posts=visiblePosts, reply=reply, mode=mode, context=`${entry.id}`, clearance=spaceSm())
                       if not focused.deleted and not focused.network
-                        ThreadReplyEntry(post=focused, reply=reply, avatar=profileAvatar, name=profileName, clearance=spaceSm())
+                        ThreadReplyEntry(checking=previewingFeedRow, post=focused, reply=reply, avatar=profileAvatar, name=profileName, clearance=spaceSm())
+                      if entry.params.id == threadFocus and repliesNotice == entry.id and not currentConversation and conversationLoading
+                        text "Loading replies…" role="status" class=WhyteXs color="tx.secondary" padding=spaceLg() testId="replies-loading"
                       for child in visiblePosts.filter(p => p.parent == focused.id) key=child.id
                         ThreadBranch(remove=requestDelete, post=child, posts=visiblePosts, mode=mode, reply=reply, open=openThread, context=`${entry.id}`, clearance=spaceSm())
                       for continuation in visiblePosts.filter(p => p.network and p.missingParent and p.root == focused.id and p.id != focused.id) key=continuation.id

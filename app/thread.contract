@@ -6,6 +6,7 @@ use AccountAvatar from "./signin.contract"
 
 component ThreadReplyEntry
   props
+    checking: bool
     avatar: string
     name: string
     post: Post
@@ -13,7 +14,7 @@ component ThreadReplyEntry
     clearance: number
   view
     column padding=spaceLg() border-top="1px solid bd.primary"
-      button press=reply(post.id) testId=`thread-reply-entry-${post.id}` aria-label=`Reply to ${post.author}` appearance="none" class=Action width="100%" min-width=0 min-height=minTouchTarget() padding=spaceSm() border="1px solid bd.primary" border-radius=radiusFull() background-color="bg.field" color="tx.secondary" display="flex" align-items="center" gap=spaceMd() flex-wrap="wrap" text-align="left" scroll-margin-top=clearance
+      button disabled=checking press=reply(post.id) testId=`thread-reply-entry-${post.id}` aria-label=`Reply to ${post.author}` appearance="none" class=Action width="100%" min-width=0 min-height=minTouchTarget() padding=spaceSm() border="1px solid bd.primary" border-radius=radiusFull() background-color="bg.field" color="tx.secondary" display="flex" align-items="center" gap=spaceMd() flex-wrap="wrap" text-align="left" scroll-margin-top=clearance
         :hover
           background-color="bg.field"
         // Keep the avatar circular as its rem size grows with the reader's text size.
@@ -23,6 +24,7 @@ component ThreadReplyEntry
 // Jera owns conversation structure; the shared author/actions keep their anatomy.
 component ThreadHero
   props
+    checking: bool
     post: Post
     posts: Post[]
     reply: action
@@ -36,12 +38,12 @@ component ThreadHero
         row gap=spaceMd() align-items="center"
           PostAvatar(post=post)
           column flex=1 min-width=0
-            Author(post=post, remove=remove, menuId=`thread-menu-${context}-${post.id}`, clearance=clearance)
+            Author(checking=checking, post=post, remove=remove, menuId=`thread-menu-${context}-${post.id}`, clearance=clearance)
         if post.visibility == "public" and mode == "private"
           text "Public post" class=WhyteXs color="tx.secondary" testId="public-thread-context"
         PostContent(post=post, bodyTestId=`thread-body-${post.id}`)
       if not post.deleted
-        PostActions(post=post, comments=(mode == "public" ? post.publicReplies : post.readableReplies), comment=reply(post.id), commentId="reply", commentLabel="Write a reply", context=`thread-${context}-${post.id}`, clearance=clearance)
+        PostActions(commentDisabled=checking, post=post, comments=(mode == "public" ? post.publicReplies : post.readableReplies), comment=reply(post.id), commentId="reply", commentLabel="Write a reply", context=`thread-${context}-${post.id}`, clearance=clearance)
 
 component ThreadRow
   props
@@ -64,10 +66,10 @@ component ThreadRow
         box aria-hidden=true pointer-events="none" position="absolute" left="1.125rem" top="2.25rem" margin-top=spaceSm() bottom=0 width=1 background-color="bd.primary"
       column flex=1 min-width=0 gap=spaceSm()
         column gap=spaceSm()
-          Author(post=post, remove=remove, menuId=`thread-menu-${context}-${post.id}`, clearance=clearance)
+          Author(checking=false, post=post, remove=remove, menuId=`thread-menu-${context}-${post.id}`, clearance=clearance)
           PostContent(post=post, bodyTestId=`thread-body-${post.id}`)
         if not post.deleted
-          PostActions(post=post, comments=(mode == "public" ? post.publicReplies : post.readableReplies), comment=reply(post.id), commentId=`reply-to-${post.id}`, commentLabel="Write a reply", context=`thread-${context}-${post.id}`, clearance=clearance)
+          PostActions(commentDisabled=false, post=post, comments=(mode == "public" ? post.publicReplies : post.readableReplies), comment=reply(post.id), commentId=`reply-to-${post.id}`, commentLabel="Write a reply", context=`thread-${context}-${post.id}`, clearance=clearance)
 
 component ThreadBranch
   props

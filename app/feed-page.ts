@@ -6,7 +6,7 @@ type Audience = { name: string; kind: string };
 type FeedRow = PostRecord & { parentInfo: Parent | null; audienceInfo: Audience | null; replyCount: number | null };
 type TimelineRow = { post: PostRecord; feed: boolean; parent: Parent | null; audience: Audience | null; publicReplies: number; readableReplies: number };
 
-export async function readTimeline(request: Request, view: View, cursor: string, focus: string): Promise<{rows: TimelineRow[]; next: string; partial: boolean}> {
+export async function readTimeline(request: Request, view: View, cursor: string, focus: string, headOnly = false, headRecord = ''): Promise<{rows: TimelineRow[]; next: string; partial: boolean; headRecord?: string}> {
   if (!focus) {
     const visibility = view.select.visibility;
     // The bounded server projection implements precisely these two current view definitions.
@@ -29,8 +29,16 @@ export async function readTimeline(request: Request, view: View, cursor: string,
     if (result.complete === false && !result.next) throw new Error('The conversation read was incomplete.');
     return result;
   };
-  const focused: PostRecord | null = (await threadRequest('q', 'postById', {id: focus})).data;
+  const focused: PostRecord | null = headRecord ? JSON.parse(headRecord) : (await threadRequest('q', 'postById', {id: focus})).data;
   if (!focused) return {rows: [], next: '', partial: false};
+  if (focused.id !== focus) throw new Error('The selected post changed.');
+  if (headOnly) {
+    const {records, feed} = selectPosts(view, [focused]);
+    const rows = records.map(post => ({post, feed: feed.has(post.id), parent: null, audience: null, publicReplies: -1, readableReplies: -1}));
+    // The second resource reuses this one authorized read, including when the
+    // selected post needs descendant context to qualify for the current view.
+    return {rows, next: '', partial: false, headRecord: JSON.stringify(focused)};
+  }
   const rootId = focused.root || focused.id;
   const [root, descendants, audiences] = await Promise.all([
     focused.id === rootId ? focused : threadRequest('q', 'postById', {id: rootId}).then(result => result.data as PostRecord | null),

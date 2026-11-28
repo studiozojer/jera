@@ -77,6 +77,7 @@ component AuthorByline
 
 component Author
   props
+    checking: bool
     post: Post
     menuId: string
     remove: action
@@ -90,13 +91,13 @@ component Author
       row gap=spaceSm() align-items="center" flex-wrap="wrap" min-width=0 flex=1 flex-basis="8rem"
         AuthorByline(post=post)
         text post.stamp color="tx.secondary" class=WhyteXs
-        if post.visibility == "private"
+        if post.visibility == "private" and post.audienceLabel != ""
           text post.audienceLabel color="tx.secondary" class=WhyteXs
       // Keep the author line at reading height; the full menu target extends
       // into the surrounding space without adding a blank line below the name.
       if not post.deleted
         box height="1.5rem" display="flex" align-items="center" flex-shrink=0
-          Menu(id=menuId, label=`More options for ${post.author}: ${post.body.slice(0, 64)}`, symbol="symbol:ellipsis", disabled=false, testId=`more-${menuId}`, clearance=clearance)
+          Menu(id=menuId, label=`More options for ${post.author}: ${post.body.slice(0, 64)}`, symbol="symbol:ellipsis", disabled=checking, testId=`more-${menuId}`, clearance=clearance)
             MenuItem(label="Copy text", menuId=menuId, destructive=false, disabled=false, press=copyPost, testId=`copy-${menuId}`)
             if post.handle != ""
               MenuItem(label=`Copy @${post.handle}`, menuId=menuId, destructive=false, disabled=false, press=copyHandle, testId=`copy-handle-${menuId}`)
@@ -106,6 +107,7 @@ component Author
 
 component PostActions
   props
+    commentDisabled: bool
     post: Post
     comments: number
     comment: action
@@ -119,7 +121,7 @@ component PostActions
     if not post.network
       row gap=0 align-items="center" flex-wrap="wrap"
         IconButton(controlId="", kind="ghost", label="Like", symbol="symbol:heart", glyphSize="1rem", targetSize="2.75rem", selected=none, disabled=true, press=unavailable, testId=`like-${context}`, clearance=clearance)
-        IconButton(controlId="", kind="ghost", label=`${comments > 0 ? `${comments} ${comments == 1 ? "reply" : "replies"}. ` : ""}${commentLabel}: ${post.author}, ${post.body.slice(0, 64)}`, symbol="symbol:icon.post-comment", glyphSize="1rem", targetSize="2.75rem", selected=none, disabled=false, press=comment, testId=commentId, clearance=clearance)
+        IconButton(controlId="", kind="ghost", label=`${comments > 0 ? `${comments} ${comments == 1 ? "reply" : "replies"}. ` : ""}${commentLabel}: ${post.author}, ${post.body.slice(0, 64)}`, symbol="symbol:icon.post-comment", glyphSize="1rem", targetSize="2.75rem", selected=none, disabled=commentDisabled, press=comment, testId=commentId, clearance=clearance)
           if comments > 0
             text `${comments}` class=WhyteXs
         IconButton(controlId="", kind="ghost", label="Repost", symbol="symbol:repeat", glyphSize="1rem", targetSize="2.75rem", selected=none, disabled=true, press=unavailable, testId=`repost-${context}`, clearance=clearance)
