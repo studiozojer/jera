@@ -494,7 +494,7 @@ component App
         refresh timeline
   action pullToRefreshThread(entryId: number)
     if top(nav).id == entryId and top(nav).name == "thread" and not pending(conversation)
-      refreshConversation
+      refreshConversation()
   action refreshConversation
     if mode == "bluesky"
       refresh linkedContext
