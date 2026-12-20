@@ -289,9 +289,15 @@ component App
   derive restoringView = account.principal == "" and pending(account) and launchView.principal != ""
   derive savedMode = currentExperience.principal == account.principal and account.principal != "" and currentExperience.mode != "" ? currentExperience.mode : ((restoringView or (account.principal != "" and launchView.principal == account.principal)) ? launchView.mode : (failed(experienceState) ? "bluesky" : ""))
   derive selectedFeed = requestedFeed != "" and pending(experienceChanged) ? requestedFeed : savedMode
-  derive linkedThread = match stack(nav).filter(r => r.name == "thread").at(0) { case some(r) => r.params.id, case none => "" }
-  resource linkedContext = threadView(account.principal, selectedFeed == "bluesky" ? linkedThread : "", page.navigationType != "", dataNow) as shape Ack else empty()
-  derive mode = selectedFeed == "bluesky" and linkedThread != "" and linkedContext.id == linkedThread and linkedContext.state != "" ? linkedContext.state : selectedFeed
+  // Feed taps already carry their view. A direct link can point to a private
+  // post even when Public was last selected. Resolve it without changing savedMode.
+  state feedThreadVisit = -1
+  derive linkedThread = match stack(nav).filter(r => r.name == "thread").at(0) { case some(r) => r.id == feedThreadVisit ? "" : r.params.id, case none => "" }
+  derive resolveLink = linkedThread != "" and (selectedFeed == "bluesky" or selectedFeed == "public")
+  resource linkedContext = threadView(account.principal, resolveLink ? linkedThread : "", page.navigationType != "", dataNow) as shape Ack else empty() transient
+  derive linkedView = resolveLink and linkedContext.id == linkedThread ? linkedContext.state : ""
+  derive mode = linkedView != "" ? linkedView : selectedFeed
+  derive needsLinkedView = resolveLink and linkedView == ""
   resource skyAccess = skyPermission(mode == "bluesky" ? account.principal : "") as shape SkyPermission else empty()
   mutation skyEnabled as shape Ack refreshes skyAccess
   derive skyAllowed = skyAccess.principal == account.principal and skyAccess.enabled
@@ -393,18 +399,18 @@ component App
   derive livePageMatches = liveTimeline.visit == accountVisit and liveTimeline.principal == account.principal and liveTimeline.viewId == mode and liveTimeline.cursor == queryCursor
   derive showingSavedPublic = not livePageMatches and not timelineFailed and mode == "public" and queryCursor == "" and savedPublic.available and savedPublic.principal == account.principal and savedPublic.visit == accountVisit and account.principal != ""
   derive timeline = showingSavedPublic ? savedPublic : liveTimeline
-  resource threadHead = loadPosts(threadFocus == "" ? "" : account.principal, mode, "", threadFocus, threadVisit, page.navigationType != "", dataNow, true, "") as shape Timeline else empty() transient
-  derive currentHead = threadFocus != "" and threadHead.visit == threadVisit and threadHead.principal == account.principal and threadHead.viewId == mode and threadHead.focus == threadFocus
+  resource threadHead = loadPosts(threadFocus == "" or needsLinkedView ? "" : account.principal, mode, "", threadFocus, threadVisit, page.navigationType != "", dataNow, true, "") as shape Timeline else empty() transient
+  derive currentHead = not needsLinkedView and threadFocus != "" and threadHead.visit == threadVisit and threadHead.principal == account.principal and threadHead.viewId == mode and threadHead.focus == threadFocus
   derive hasHead = currentHead and threadHead.available and threadHead.headRecord != ""
   resource conversation = loadPosts(hasHead ? account.principal : "", mode, "", threadFocus, threadVisit, page.navigationType != "", threadHead.readAt, false, (hasHead ? threadHead.headRecord : "")) as shape Timeline else empty() transient
   derive currentTimeline = account.principal != "" and (showingSavedPublic or livePageMatches)
   derive currentConversation = hasHead and conversation.headRecord == threadHead.headRecord and conversation.visit == threadVisit and conversation.principal == account.principal and conversation.viewId == mode and conversation.focus == threadFocus
-  derive resolvingLinkedThread = mode == "bluesky" and (linkedContext.id != linkedThread or pending(linkedContext))
+  derive resolvingLinkedThread = needsLinkedView and (linkedContext.id != linkedThread or pending(linkedContext))
   derive headSettled = currentHead and not pending(threadHead)
   derive detailsSettled = currentConversation and not pending(conversation)
-  derive threadPending = mode == "bluesky" ? pending(linkedContext) : (pending(threadHead) or pending(conversation))
-  derive conversationFailed = mode == "bluesky" ? failed(linkedContext) : failed(threadHead) or (headSettled and not threadHead.available) or (hasHead and (failed(conversation) or (detailsSettled and not conversation.available)))
-  derive conversationUnavailable = mode == "bluesky" ? not resolvingLinkedThread and not failed(linkedContext) : (headSettled and threadHead.available and not hasHead) or (detailsSettled and conversation.available)
+  derive threadPending = needsLinkedView ? pending(linkedContext) : (pending(threadHead) or pending(conversation))
+  derive conversationFailed = needsLinkedView ? failed(linkedContext) : failed(threadHead) or (headSettled and not threadHead.available) or (hasHead and (failed(conversation) or (detailsSettled and not conversation.available)))
+  derive conversationUnavailable = needsLinkedView ? not resolvingLinkedThread and not failed(linkedContext) : (headSettled and threadHead.available and not hasHead) or (detailsSettled and conversation.available)
   derive conversationLoading = not conversationFailed and not conversationUnavailable
   derive authorIds = (currentTimeline ? timeline.authorIds : []).concat(currentConversation ? conversation.authorIds : [])
   resource postProfiles = refreshPostProfiles(account.principal, mode, authorIds, dataNow) as shape PostProfiles else empty()
@@ -541,7 +547,7 @@ component App
         else
           publicCursors = []
   action refreshConversation
-    if mode == "bluesky"
+    if needsLinkedView
       refresh linkedContext
     refresh threadHead
     refresh conversation
@@ -612,6 +618,7 @@ component App
     if top(nav).name == "home"
       if account.principal != "" and feedPosts.filter(p => p.id == id).length == 1
         let destination = push(nav, path("thread", id))
+        feedThreadVisit = top(destination).id
         feedThreadKey = `${account.principal}|${mode}|${feedVisit}|${queryCursor}|${top(destination).id}`
         nav = destination
     else
