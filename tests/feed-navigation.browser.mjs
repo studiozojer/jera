@@ -11,6 +11,7 @@ import { extname, resolve, sep } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { chromium } from '../tooling/exact/node_modules/playwright-core/index.mjs';
 import { chromium as browserBinary } from '../tooling/exact/scripts/agent-launch.mjs';
+import { lexicons } from '../contracts/registry.mjs';
 import { JeraClient, intentId } from '../scripts/client.mjs';
 import { backendDirectory } from '../scripts/backend-location.mjs';
 
@@ -60,8 +61,13 @@ async function seed(tmp) {
   const otherSession = await service.request('/auth/session', {principal:'did:plc:' + 'b'.repeat(24), days:1});
   const other = new JeraClient(storeOrigin, otherSession.session.token);
   const shared = (await other.mutate('createAudience', {name:'Thread test', kind:'shared'})).result.id;
-  await other.mutate('setAudienceMember', {audience:shared, principal:reader, access:'read'});
-  latest.shared = (await other.mutate('publishPost', {intent:intentId(), body:'Synthetic shared post', visibility:'private', audience:shared, parent:null})).result.id;
+  await other.mutate('setAudienceMember', {audience:shared, principal:reader, access:'reply'});
+  const {ref, digest} = lexicons.find(entry => entry.ref === 'contribution.v1');
+  const writer = new JeraClient(gatewayOrigin, otherSession.session.token);
+  latest.shared = (await writer.publishRecord({intent:intentId(), lexicon:{ref,digest}, audience:shared, parent:null,
+    payload:{purpose:'reflect', body:'Synthetic shared post', references:[]}})).result.id;
+  latest.sharedReply = (await writer.publishRecord({intent:intentId(), lexicon:{ref,digest}, audience:shared, parent:latest.shared,
+    payload:{purpose:'reflect', body:'Synthetic description', references:[]}})).result.id;
   latest.addPublic = async () => (await owner.mutate('publishPost', {intent:intentId(), body:'Saved preview test', visibility:'public', audience:null, parent:null})).result.id;
   latest.remove = id => owner.mutate('deletePost', {id});
   latest.revokeShared = () => other.mutate('removeAudienceMember', {audience:shared, principal:reader});
@@ -453,6 +459,17 @@ async function checkThreadHandoff(browser, siteOrigin, latest) {
     await row.waitFor();
 
     await context.unroute(gatewayOrigin + '/q/threadPosts');
+    // A member following a shared URL may have last used Public.
+    await page.goto(siteOrigin + '/thread/' + latest.shared);
+    await at('thread-body-' + latest.shared).or(at('thread-unavailable')).waitFor({timeout:6000});
+    assert.equal(await at('thread-body-' + latest.shared).count(), 1, 'a granted private link opens from Public');
+    await at('thread-body-' + latest.sharedReply).waitFor({timeout:4000});
+    await at('reply').click();
+    await at('reply-private-only').waitFor({timeout:4000});
+    await at('cancel').click();
+    await at('composer').waitFor({state:'hidden'});
+    await at('back').click();
+    await row.waitFor({timeout:4000});
     const cancelled = await holdNextPostRead(context);
     try {
       await row.click();
@@ -496,6 +513,10 @@ async function checkThreadHandoff(browser, siteOrigin, latest) {
       direct.release();
     }
     await at('thread-body-' + latest.public).waitFor();
+    await at('back').click();
+    await page.goto(siteOrigin + '/thread/' + latest.shared);
+    await at('thread-unavailable').waitFor({timeout:6000});
+    assert.equal(await at('thread-body-' + latest.shared).count(), 0, 'a revoked direct link stays closed');
     await at('back').click();
     await at('header-experience-bluesky').click();
     await page.waitForURL('**/');
