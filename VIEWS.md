@@ -74,7 +74,7 @@ One exclusive local lock protects each checkpoint path; a successful run atomica
 | Adapter | Identity/revision | Changes and access |
 |---|---|---|
 | Snapback | Logical source + immutable post ID; SHA-256 of canonical decoded record | Pages authenticated `postsList`; honors RLS before selection/counts. Retains exact lexicon payload and deletion tombstones. Existing posts are immutable except author-owned deletion; new revisions here observe that transition, not an invented edit API. |
-| Folder | Logical source + relative path; SHA-256 of raw UTF-8 bytes | Reads `.md`, `.yao`, `.txt` recursively. Preserves Unicode, whitespace and BOM. Rename is a withdrawal plus a new file observation, never a newly attributed human post. Source paths remain references; there is no upload or network authority. |
+| Folder | Logical source + relative path; SHA-256 of raw UTF-8 bytes | Reads `.md`, `.爻`, `.yao`, `.txt` recursively. Preserves Unicode, whitespace and BOM. Rename is a withdrawal plus a new file observation, never a newly attributed human post. Source paths remain references; there is no upload or network authority. |
 
 The folder adapter requires a canonical directory without symlinks, refuses symlink entries, bounds depth to 16, total entries to 4,000, supported files to 1,000, each file to 256 KiB and total contents to 8 MiB. It bounds the actual read and checks file identity/metadata around it. Invalid UTF-8, changed/unreadable files, a missing directory or exceeded bounds make the whole source unavailable for that run. It is a reader within a trusted local filesystem, not an OS sandbox against a hostile process replacing ancestor directories concurrently.
 

@@ -116,3 +116,131 @@ test('real store: mixed sources, RLS, exact payloads, deletion, revocation and r
   await writeFile(checkpointPath+'.lock','');
   assert.throws(observe,'a concurrent observer must not overwrite the checkpoint');
 });
+
+test('agent graph: distinct actors, pinned private citations, replay, deletion and revocation', async t => {
+  const { graphRequest } = await import('../graph/api.mjs');
+  const { createHandler } = await import(resolve(backendDirectory(), 'auth/service.mjs'));
+  const dir = await temporary(t);
+  await mkdir(resolve(dir, 'snapback'));
+  await copyFile(resolve(backendDirectory(), 'snapback/schema.q'), resolve(dir, 'snapback/schema.q'));
+  const server = await start(dir);
+  t.after(() => server.stop());
+  const serviceToken = execFileSync(cli, ['token', '--service', 'atproto-auth'], { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  const service = new JeraClient(server.url, serviceToken);
+  // Same origin as production. Forward read queries to the disposable store.
+  // Only OAuth restoration is simulated. The publication handler is real.
+  const publish = createHandler({ client: { restore: async did => ({ did }) }, store: {},
+    publicOrigin: server.url, callbacks: [], snapbackOrigin: server.url, serviceToken });
+  const gateway = createServer(async (req, res) => {
+    if (!req.url.startsWith('/q/')) return publish(req, res);
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const reply = await fetch(server.url + req.url, { method: 'POST', body: Buffer.concat(chunks),
+      headers: { authorization: req.headers.authorization, 'content-type': 'application/json' } });
+    res.writeHead(reply.status); res.end(await reply.text());
+  });
+  gateway.listen(0, '127.0.0.1'); await once(gateway, 'listening');
+  t.after(() => new Promise(done => gateway.close(done)));
+  const origin = 'http://127.0.0.1:' + gateway.address().port;
+  async function actor(letter) {
+    const did = 'did:plc:' + letter.repeat(24);
+    const { session } = await service.request('/auth/session', { principal: did, days: 1 });
+    return { did, token: session.token, client: new JeraClient(server.url, session.token) };
+  }
+  const owner = await actor('a'), agent = await actor('b'), peer = await actor('c');
+  const audience = (await owner.client.mutate('ensureAudience', {})).result.id;
+  const add = (who, access) => owner.client.mutate('setAudienceMember', { audience, principal: who.did, access });
+  await add(agent, 'reply');
+  await add(peer, 'read');
+  const parent = (await owner.client.mutate('publishPost', { intent: intentId(), body: 'First idea',
+    visibility: 'private', audience, parent: null })).result;
+  await owner.client.mutate('publishPost', { intent: intentId(), body: 'Shared outside', visibility: 'public',
+    audience: null, parent: null });
+
+  const note = '---\nid: study/one\n---\nNever copy this text';
+  async function reader(who) {
+    const root = resolve(dir, who.did.slice(-1));
+    await mkdir(root); await writeFile(resolve(root, 'source.爻'), note);
+    const config = { bindings: { reader: who.did, sources: {
+      network: { type: 'snapback', origin, principal: who.did, tokenEnv: 'SESSION' },
+      notes: { type: 'folder', root },
+    }, audiences: { circle: { source: 'network', id: audience } } }, share: { notes: ['circle'] } };
+    const run = (op, arg) => graphRequest(config, op, arg, { SESSION: who.token });
+    return { config, run, find: async text => (await run('search', { text })).hits[0]?.ref };
+  }
+  const a = await reader(agent), b = await reader(peer);
+  const source = await a.find('study/one');
+  const root = await a.find('First idea'), outside = await a.find('Shared outside');
+  const request = { parent: root, body: 'Consider this source', links: [{ relation: 'extends', ref: source }] };
+  await assert.rejects(a.run('prepare', { ...request, parent: outside }), /private destination/);
+  await assert.rejects(a.run('prepare', { ...request, links: [{ relation: 'supports', ref: outside }] }), /same post audience/);
+  const destinations = a.config.bindings.audiences;
+  a.config.bindings.audiences = {};
+  await assert.rejects(a.run('prepare', { ...request, links: [] }), /private destination/);
+  a.config.bindings.audiences = destinations;
+  const { plan } = await a.run('prepare', request);
+  const altered = structuredClone(plan);
+  altered.request.body = 'After review';
+  await assert.rejects(a.run('publish', altered), { code: 'PLAN_CHANGED' });
+  assert.equal(plan.preview.author, agent.did);
+  assert.equal(plan.preview.audience, audience);
+  assert.equal(await b.find('Consider'), undefined);
+  a.config.share.notes = [];
+  await assert.rejects(a.run('publish', plan), /not granted/);
+  a.config.share.notes = ['circle'];
+  await assert.rejects(b.run('publish', plan), /context changed/);
+  const { plan: refused } = await b.run('prepare', request);
+  await assert.rejects(b.run('publish', refused), { code: 'AUDIENCE_UNAVAILABLE' });
+  const { receipt } = await a.run('publish', plan);
+  assert.equal(receipt.author, agent.did);
+  assert.equal(receipt.parent, parent.id);
+  assert.deepEqual((await a.run('publish', plan)).receipt, receipt);
+  const reply = await b.find('Consider');
+  assert.deepEqual(receipt.ref, reply);
+  const { record } = await b.run('read', reply);
+  assert.equal(record.author, agent.did);
+  assert.equal(record.payload.references[0].revision, source.revision);
+  for (const hidden of ['source.爻', 'study/one', 'Never copy', dir]) assert.ok(!JSON.stringify(record).includes(hidden));
+  const { links } = await b.run('links', reply);
+  assert.deepEqual(links.map(l => l.relation), ['reply', 'extends']);
+  assert.deepEqual((await b.run('links', source)).links[0].from, reply);
+  await writeFile(resolve(dir, 'b/source.爻'), note + ' changed');
+  const stale = (await a.run('links', reply)).links.find(link => link.relation === 'extends');
+  assert.deepEqual(stale.to, source);
+  assert.equal(stale.current.id, source.id);
+  assert.notEqual(stale.current.revision, source.revision);
+  await assert.rejects(a.run('publish', plan), /revision changed/);
+  // A word is an addressable starting point, even if nobody agrees on its definition.
+  const host = await reader(owner);
+  const post = async (who, request) => {
+    const { plan } = await who.run('prepare', request);
+    return (await who.run('publish', plan)).receipt;
+  };
+  const word = { destination: 'circle', body: 'Provenance', links: [] };
+  await post(host, word);
+  const concept = await a.find('Provenance');
+  await post(host, word);
+  const words = (await a.run('search', { text: 'Provenance' })).hits;
+  assert.equal(words.length, 2);
+  assert.notEqual(words[0].ref.id, words[1].ref.id);
+  const description = { parent: concept, links: [{ relation: 'describes', ref: concept }] };
+  await post(a, { ...description, body: 'How an idea got here' });
+  await post(host, { ...description, body: 'A record of who contributed' });
+  await post(a, { parent: concept, body: 'A passing remark', links: [] });
+  const fromPhrase = await b.run('search', { text: 'idea got here' });
+  assert.equal(fromPhrase.describes.length, 1);
+  assert.deepEqual(fromPhrase.describes[0].subject.ref, concept);
+  assert.equal(fromPhrase.describes[0].edge.author, agent.did);
+  assert.equal((await b.run('search', { text: 'passing remark' })).describes.length, 0);
+  const related = (await b.run('links', concept)).links;
+  assert.deepEqual(new Set(related.filter(e => e.relation === 'describes').map(e => e.author)),
+    new Set([owner.did, agent.did]));
+  assert.equal(related.filter(e => e.kind === 'thread').length, 3);
+  await owner.client.mutate('removeAudienceMember', { audience, principal: peer.did });
+  assert.equal((await b.run('search', { text: 'idea got here' })).describes.length, 0);
+  assert.equal((await b.run('links', source)).links.length, 0);
+  await assert.rejects(b.run('read', reply), /unavailable/);
+  await agent.client.mutate('deletePost', { id: receipt.post });
+  assert.equal(await a.find('Consider'), undefined);
+  assert.equal((await a.run('links', root)).links.length, 0);
+});

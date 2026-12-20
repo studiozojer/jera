@@ -66,7 +66,7 @@ export async function folderSnapshot(source, binding) {
       const path = join(directory, entry.name);
       if (entry.isSymbolicLink()) throw new Error('Folder scan refuses symlinks.');
       if (entry.isDirectory()) { await walk(path, depth + 1); continue; }
-      if (!entry.isFile() || !['.md', '.yao', '.txt'].includes(extname(entry.name))) continue;
+      if (!entry.isFile() || !['.md', '.爻', '.yao', '.txt'].includes(extname(entry.name))) continue;
       if (records.length >= 1000 || await realpath(path) !== path) throw new Error('Folder exceeds file bound or changed paths.');
       const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
       try {
