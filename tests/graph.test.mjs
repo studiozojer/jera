@@ -1,0 +1,44 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { graphRequest } from '../graph/api.mjs';
+
+test('file graph: exact reads, typed links, rename, drift and duplicate identities', async t => {
+  const dir = await realpath(await mkdtemp(resolve(tmpdir(), 'jera-graph-')));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const config = { bindings: { reader: 'local', sources: { garden: { type: 'folder', root: dir } }, audiences: {} } };
+  const run = (op, input) => graphRequest(config, op, input);
+  const text = '\uFEFF---\nid: ideas/one\ntitle: Café\nauthor: Someone\nedges:\n  - target: ideas/two\n    type: extends\n    note: "earlier account"\n---\nOriginal ♍️  ';
+  await writeFile(resolve(dir, 'one.爻'), text);
+  await writeFile(resolve(dir, 'two.yao'), '---\nid: ideas/two\n---\nSecond');
+  await writeFile(resolve(dir, 'bad.md'), '---\nid: [\n---\nBroken metadata');
+  const search = await run('search', { text: 'CAFE\u0301 original' });
+  assert.equal(search.hits.length, 1);
+  assert.equal(search.warnings[0].code, 'INVALID_METADATA');
+  assert.equal(search.hits[0].declaredAuthor, 'Someone');
+  assert.equal(search.hits[0].author, undefined);
+  const first = search.hits[0].ref;
+  assert.equal((await run('read', first)).record.body, text);
+  const { links, peers } = await run('links', first);
+  assert.equal(links[0].relation, 'extends');
+  assert.equal(links[0].note, 'earlier account');
+  assert.deepEqual((await run('links', peers[0].ref)).links, links);
+  await rename(resolve(dir, 'one.爻'), resolve(dir, 'other.爻'));
+  assert.equal((await run('read', first)).node.path, 'other.爻');
+  await writeFile(resolve(dir, 'other.爻'), text + '!');
+  await assert.rejects(run('read', first), /revision changed/);
+  await assert.rejects(run('search', { text: 'one', root: '/' }), /contract fields/);
+  await assert.rejects(run('search', { text: 'one', limit: 101 }));
+  await writeFile(resolve(dir, 'config.json'), JSON.stringify(config));
+  const cli = fileURLToPath(new URL('../scripts/graph.mjs', import.meta.url));
+  const answer = JSON.parse(execFileSync(process.execPath, [cli, resolve(dir,'config.json'), 'search', '-'],
+    { input: JSON.stringify({ text: 'ideas/one' }) }));
+  assert.equal(answer.hits[0].ref.id, first.id);
+  assert.notEqual(answer.hits[0].ref.revision, first.revision);
+  await writeFile(resolve(dir, 'duplicate.爻'), text);
+  await assert.rejects(run('search', { text: 'one' }), /Ambiguous/);
+});

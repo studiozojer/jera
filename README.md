@@ -57,6 +57,7 @@ The real-store view test and simulated-provider browser fixture use disposable s
 | `snapback/generated/` | Generated client API for Jera’s pinned Snapback release |
 | `contracts/` | Immutable lexicons and portable view definitions |
 | `views/` | Read-only source adapters and bounded evaluation |
+| [`graph/`](GRAPH.md) | Agent search, traversal and explicitly submitted private contributions |
 | `scripts/` | Build, packaging and agent CLI |
 | `ops/` | Static Jera web release and routing |
 | `tests/` | Client, view-integration and browser checks |
